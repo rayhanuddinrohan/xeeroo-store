@@ -549,7 +549,8 @@ export const UnifiedAdminDrawer: React.FC = () => {
                   </div>
                   <span
                     className={`text-[9px] px-1.5 py-0.2 rounded font-bold ${
-                      facebookConfig?.enabled && facebookConfig?.autoPostOnAdd
+                      facebookConfig?.enabled &&
+                      (facebookConfig?.autoPostOnAdd || facebookConfig?.autoPostInStock !== false)
                         ? 'bg-emerald-100 text-emerald-800'
                         : 'bg-gray-100 text-gray-600'
                     }`}

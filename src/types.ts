@@ -95,6 +95,16 @@ export interface FacebookConfig {
   accessToken: string;
   enabled: boolean;
   autoPostOnAdd: boolean;
+  instantPostExplicitlySet?: boolean;
+  autoPostInStock?: boolean;
+  autoPostIntervalMinutes?: number;
+  autoPostCycleMode?: 'continuous' | 'cooldown' | 'unposted_only';
+  onlyUnpostedProducts?: boolean;
+  repostCooldownDays?: number;
+  lastAutoRunAt?: string;
+  autoPostLockUntil?: string;
+  lastAutoPostedProductId?: string;
+  lastAutoPostedProductTitle?: string;
   customHashtags?: string;
   customPrefix?: string;
   includePrice?: boolean;
@@ -108,6 +118,20 @@ export interface FacebookConfig {
 export interface ProductColor {
   name: string;
   hex?: string;
+  price?: number;
+  sellingPrice?: number;
+  stockQuantity?: number;
+  imageUrl?: string;
+  images?: string[];
+}
+
+export interface ProductSize {
+  name: string;
+  price?: number;
+  sellingPrice?: number;
+  stockQuantity?: number;
+  imageUrl?: string;
+  images?: string[];
 }
 
 export interface Product {
@@ -127,7 +151,7 @@ export interface Product {
   inStock?: boolean;
   variants?: any[];
   colors?: (string | ProductColor)[];
-  sizes?: string[];
+  sizes?: (string | ProductSize)[];
   soldCount?: number;
   sku?: string;
   categoryId: string;
@@ -205,6 +229,8 @@ export interface CartItem {
   quantity: number;
   selectedColor?: string;
   selectedSize?: string;
+  unitPrice?: number;
+  variantImage?: string;
 }
 
 export interface NotificationToast {

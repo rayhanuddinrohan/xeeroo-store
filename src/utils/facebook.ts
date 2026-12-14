@@ -29,7 +29,13 @@ export const DEFAULT_FACEBOOK_CONFIG: FacebookConfig = {
   pageId: ENV_FACEBOOK_PAGE_ID || '103314657990315',
   accessToken: ENV_FACEBOOK_PAGE_ACCESS_TOKEN || VERIFIED_PAGE_ACCESS_TOKEN,
   enabled: true,
-  autoPostOnAdd: true,
+  autoPostOnAdd: false,
+  instantPostExplicitlySet: false,
+  autoPostInStock: true,
+  autoPostIntervalMinutes: 60,
+  autoPostCycleMode: 'continuous',
+  onlyUnpostedProducts: false,
+  repostCooldownDays: 0,
   customPrefix: '🔥 NEW ARRIVAL AT XEEROO!',
   customHashtags: '#XEEROO #OnlineShopping #Bangladesh #EcommerceBD #Gadgets #Tech',
   includePrice: true,
@@ -50,6 +56,15 @@ export const getStoredFacebookConfig = (): FacebookConfig => {
           ? VERIFIED_PAGE_ACCESS_TOKEN
           : parsed.accessToken || ENV_FACEBOOK_PAGE_ACCESS_TOKEN || VERIFIED_PAGE_ACCESS_TOKEN;
 
+      const resolvedCycleMode: 'continuous' | 'cooldown' | 'unposted_only' =
+        parsed.autoPostCycleMode === 'cooldown' ||
+        parsed.autoPostCycleMode === 'unposted_only' ||
+        parsed.autoPostCycleMode === 'continuous'
+          ? parsed.autoPostCycleMode
+          : 'continuous';
+
+      const instantExplicit = Boolean(parsed.instantPostExplicitlySet);
+
       return {
         ...DEFAULT_FACEBOOK_CONFIG,
         ...parsed,
@@ -57,7 +72,21 @@ export const getStoredFacebookConfig = (): FacebookConfig => {
         accessToken: storedToken,
         websiteUrl: parsed.websiteUrl || DEFAULT_FACEBOOK_CONFIG.websiteUrl,
         enabled: parsed.enabled !== undefined ? Boolean(parsed.enabled) : true,
-        autoPostOnAdd: parsed.autoPostOnAdd !== undefined ? Boolean(parsed.autoPostOnAdd) : true,
+        instantPostExplicitlySet: instantExplicit,
+        autoPostOnAdd: instantExplicit ? Boolean(parsed.autoPostOnAdd) : false,
+        autoPostInStock: parsed.autoPostInStock !== undefined ? Boolean(parsed.autoPostInStock) : true,
+        autoPostIntervalMinutes:
+          typeof parsed.autoPostIntervalMinutes === 'number' && parsed.autoPostIntervalMinutes >= 5
+            ? parsed.autoPostIntervalMinutes
+            : 60,
+        autoPostCycleMode: resolvedCycleMode,
+        onlyUnpostedProducts: resolvedCycleMode === 'unposted_only',
+        repostCooldownDays:
+          resolvedCycleMode === 'cooldown'
+            ? typeof parsed.repostCooldownDays === 'number' && parsed.repostCooldownDays >= 1
+              ? parsed.repostCooldownDays
+              : 3
+            : 0,
       };
     }
   } catch (e) {
@@ -145,7 +174,11 @@ export const formatProductCaption = (
     lines.push('');
   }
 
-  lines.push('🚚 সারা বাংলাদেশে ক্যাশ অন ডেলিভারি (Cash on Delivery) সুবিধা!');
+  if (product.requireFullPayment) {
+    lines.push('💳 প্রিপেইড অর্ডার: ওয়েবসাইট থেকে অগ্রিম ফুল পেমেন্ট করে অর্ডার কনফার্ম করতে হবে।');
+  } else {
+    lines.push('🚚 সারা বাংলাদেশে ক্যাশ অন ডেলিভারি (Cash on Delivery) সুবিধা!');
+  }
   lines.push('📞 Hotline / WhatsApp: +8801570243005');
   lines.push('━━━━━━━━━━━━━━━━━━━━');
 
@@ -468,6 +501,168 @@ export const publishProductToFacebook = async (
   return {
     success: false,
     message: 'ফেসবুক পোস্ট করার সময় অপ্রত্যাশিত ত্রুটি ঘটেছে। অনুগ্রহ করে আবার চেষ্টা করুন।',
+  };
+};
+
+/**
+ * Checks whether a product currently has sellable inventory (top-level or variant stock).
+ */
+export const isProductInStockForAutoPost = (product: Product): boolean => {
+  if (!product || product.isPublished === false) return false;
+  if (Number(product.stockQuantity) > 0) return true;
+  if (Array.isArray(product.colors)) {
+    const hasColorStock = product.colors.some(
+      (c) => typeof c !== 'string' && Number(c?.stockQuantity) > 0
+    );
+    if (hasColorStock) return true;
+  }
+  if (Array.isArray(product.sizes)) {
+    const hasSizeStock = product.sizes.some(
+      (s) => typeof s !== 'string' && Number(s?.stockQuantity) > 0
+    );
+    if (hasSizeStock) return true;
+  }
+  return false;
+};
+
+export const resolveAutoPostCycleMode = (
+  config: Partial<FacebookConfig> = {}
+): 'continuous' | 'cooldown' | 'unposted_only' => {
+  if (
+    config.autoPostCycleMode === 'continuous' ||
+    config.autoPostCycleMode === 'cooldown' ||
+    config.autoPostCycleMode === 'unposted_only'
+  ) {
+    return config.autoPostCycleMode;
+  }
+  return 'continuous';
+};
+
+/**
+ * Checks whether a published in-stock product is eligible to be auto-posted right now.
+ */
+export const isProductEligibleForAutoPost = (
+  product: Product,
+  config: Partial<FacebookConfig> = {},
+  nowMs: number = Date.now()
+): boolean => {
+  if (!isProductInStockForAutoPost(product)) return false;
+
+  const hasBeenPosted = Boolean(product.facebookPostId || product.facebookPostedAt);
+  if (!hasBeenPosted) return true;
+
+  const cycleMode = resolveAutoPostCycleMode(config);
+  if (cycleMode === 'unposted_only') {
+    return false;
+  }
+
+  // Continuous cycle mode: once a product finishes its turn, it automatically waits
+  // behind older-posted items and restarts as soon as the cycle completes!
+  if (cycleMode === 'continuous') {
+    return true;
+  }
+
+  // Cooldown mode: wait explicit cooldown days before reposting the item
+  const cooldownDays =
+    typeof config.repostCooldownDays === 'number' && config.repostCooldownDays >= 1
+      ? config.repostCooldownDays
+      : 3;
+  const lastPostedMs = product.facebookPostedAt ? new Date(product.facebookPostedAt).getTime() : 0;
+  if (!lastPostedMs || Number.isNaN(lastPostedMs)) return true;
+
+  return nowMs - lastPostedMs >= cooldownDays * 24 * 60 * 60 * 1000;
+};
+
+/**
+ * Picks the next in-stock product eligible for automatic Facebook posting using strict round-robin cycling:
+ * 1. Never-posted in-stock products go first (by priority rank, then newest).
+ * 2. Once all in-stock products have been posted once, starts a fresh cycle from the oldest-posted item
+ *    (avoiding repeating the exact last auto-posted item back-to-back whenever 2+ items are in stock).
+ */
+export const pickNextEligibleInStockProduct = (
+  products: Product[],
+  config: Partial<FacebookConfig> = {},
+  nowMs: number = Date.now()
+): Product | null => {
+  const eligible = products.filter((p) => isProductEligibleForAutoPost(p, config, nowMs));
+  if (eligible.length === 0) return null;
+
+  const lastPostedId = config.lastAutoPostedProductId;
+
+  eligible.sort((a, b) => {
+    const aPosted = Boolean(a.facebookPostId || a.facebookPostedAt);
+    const bPosted = Boolean(b.facebookPostId || b.facebookPostedAt);
+    if (aPosted !== bPosted) return aPosted ? 1 : -1;
+
+    // For never-posted items: honor priority rank first, then newest
+    if (!aPosted && !bPosted) {
+      const aPrio =
+        a.priority !== undefined && a.priority !== null && Number(a.priority) > 0
+          ? Number(a.priority)
+          : Number.MAX_SAFE_INTEGER;
+      const bPrio =
+        b.priority !== undefined && b.priority !== null && Number(b.priority) > 0
+          ? Number(b.priority)
+          : Number.MAX_SAFE_INTEGER;
+      if (aPrio !== bPrio) return aPrio - bPrio;
+
+      const aCreated = a.createdAt ? new Date(a.createdAt).getTime() : 0;
+      const bCreated = b.createdAt ? new Date(b.createdAt).getTime() : 0;
+      return bCreated - aCreated;
+    }
+
+    // For already-posted items (cycling): never repeat the exact last item back-to-back if others exist
+    if (eligible.length > 1 && lastPostedId) {
+      if (a.id === lastPostedId && b.id !== lastPostedId) return 1;
+      if (b.id === lastPostedId && a.id !== lastPostedId) return -1;
+    }
+
+    // Strict round-robin: oldest posted timestamp goes first so every in-stock item gets 1 turn per cycle
+    const aTime = a.facebookPostedAt ? new Date(a.facebookPostedAt).getTime() : 0;
+    const bTime = b.facebookPostedAt ? new Date(b.facebookPostedAt).getTime() : 0;
+    if (aTime !== bTime) return aTime - bTime;
+
+    const aPrio =
+      a.priority !== undefined && a.priority !== null && Number(a.priority) > 0
+        ? Number(a.priority)
+        : Number.MAX_SAFE_INTEGER;
+    const bPrio =
+      b.priority !== undefined && b.priority !== null && Number(b.priority) > 0
+        ? Number(b.priority)
+        : Number.MAX_SAFE_INTEGER;
+    return aPrio - bPrio;
+  });
+
+  return eligible[0] || null;
+};
+
+/**
+ * Computes auto-post queue stats for in-stock products.
+ */
+export const computeFacebookAutoPostQueueStats = (
+  products: Product[],
+  config: Partial<FacebookConfig> = {},
+  nowMs: number = Date.now()
+) => {
+  const inStockPublished = products.filter(isProductInStockForAutoPost);
+  const postedInStock = inStockPublished.filter((p) =>
+    Boolean(p.facebookPostId || p.facebookPostedAt)
+  );
+  const unpostedInStock = inStockPublished.filter(
+    (p) => !p.facebookPostId && !p.facebookPostedAt
+  );
+  const eligibleQueue = inStockPublished.filter((p) =>
+    isProductEligibleForAutoPost(p, config, nowMs)
+  );
+  const cycleMode = resolveAutoPostCycleMode(config);
+
+  return {
+    totalInStock: inStockPublished.length,
+    postedInStock: postedInStock.length,
+    unpostedInStock: unpostedInStock.length,
+    eligibleQueue: eligibleQueue.length,
+    cycleMode,
+    isContinuousCycle: cycleMode === 'continuous',
   };
 };
 

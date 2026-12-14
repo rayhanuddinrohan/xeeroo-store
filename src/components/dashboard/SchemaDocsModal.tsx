@@ -185,7 +185,7 @@ CREATE POLICY "Staff update order status" ON public.orders FOR UPDATE
   };
 
   return (
-    <div className="max-w-6xl mx-auto py-6">
+    <div className="w-full py-4">
       <div className="bg-white rounded-2xl border border-gray-200 shadow-sm overflow-hidden">
         {/* Header */}
         <div className="p-6 bg-slate-900 text-white border-b border-slate-800 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">

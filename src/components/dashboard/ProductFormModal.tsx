@@ -5,9 +5,15 @@
 
 import React, { useState, useEffect, useMemo } from 'react';
 import { useStore } from '../../context/StoreContext';
-import { Product } from '../../types';
+import { Product, ProductColor, ProductSize } from '../../types';
 import { scrapeProductFromAnyUrl } from '../../utils/productScraper';
 import { calculateDiscount } from '../../utils/pricing';
+import {
+  computeTotalStockFromColors,
+  computeTotalStockFromSizes,
+  normalizeProductColors,
+  normalizeProductSizes,
+} from '../../utils/productVariants';
 import { generateShortCode, getProductShortUrl, getProductShortCode, generateAlphanumericId } from '../../utils/productUrl';
 import {
   X,
@@ -110,19 +116,27 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
   const [categoryId, setCategoryId] = useState('');
   const [isPublished, setIsPublished] = useState(true);
   const [requireFullPayment, setRequireFullPayment] = useState(false);
-  const [postToFacebook, setPostToFacebook] = useState(true);
+  const [postToFacebook, setPostToFacebook] = useState(false);
   const [brand, setBrand] = useState('');
   const [priority, setPriority] = useState<number | ''>('');
   const [featuresText, setFeaturesText] = useState('');
 
-  // Multi-Color State
-  const [colors, setColors] = useState<{ name: string; hex?: string }[]>([]);
+  // Multi-Color State (with optional per-color stockQuantity, price & multiple images)
+  const [colors, setColors] = useState<ProductColor[]>([]);
   const [newColorName, setNewColorName] = useState('');
   const [newColorHex, setNewColorHex] = useState('#111827');
+  const [newColorQty, setNewColorQty] = useState<string>('');
+  const [newColorPrice, setNewColorPrice] = useState<string>('');
+  const [newColorSellingPrice, setNewColorSellingPrice] = useState<string>('');
+  const [newColorImages, setNewColorImages] = useState<string[]>(['']);
 
-  // Multi-Size State
-  const [sizes, setSizes] = useState<string[]>([]);
+  // Multi-Size State (with optional per-size stockQuantity, price & multiple images)
+  const [sizes, setSizes] = useState<ProductSize[]>([]);
   const [newSizeName, setNewSizeName] = useState('');
+  const [newSizeQty, setNewSizeQty] = useState<string>('');
+  const [newSizePrice, setNewSizePrice] = useState<string>('');
+  const [newSizeSellingPrice, setNewSizeSellingPrice] = useState<string>('');
+  const [newSizeImages, setNewSizeImages] = useState<string[]>(['']);
 
   // Auto-calculated percentage discount based on formula: Math.round(((Selling - Current) / Selling) * 100)
   const discountInfo = useMemo(() => {
@@ -259,19 +273,16 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
       setThumbnailUrl(productImgs[0] || '');
       setGalleryUrls(productImgs.slice(1));
 
-      // Parse colors
+      // Parse colors (preserving per-color price, sellingPrice, and stockQuantity)
       if (productToEdit.colors && Array.isArray(productToEdit.colors)) {
-        const parsedColors = productToEdit.colors.map(c =>
-          typeof c === 'string' ? { name: c, hex: '#111827' } : { name: c.name, hex: c.hex || '#111827' }
-        );
-        setColors(parsedColors);
+        setColors(normalizeProductColors(productToEdit.colors));
       } else {
         setColors([]);
       }
 
-      // Parse sizes
+      // Parse sizes (preserving per-size price, sellingPrice, stockQuantity & imageUrl)
       if (productToEdit.sizes && Array.isArray(productToEdit.sizes)) {
-        setSizes([...productToEdit.sizes]);
+        setSizes(normalizeProductSizes(productToEdit.sizes));
       } else {
         setSizes([]);
       }
@@ -297,6 +308,18 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
       setColors([]);
       setSizes([]);
     }
+    setPostToFacebook(false);
+    setNewColorName('');
+    setNewColorHex('#111827');
+    setNewColorQty('');
+    setNewColorPrice('');
+    setNewColorSellingPrice('');
+    setNewColorImages(['']);
+    setNewSizeName('');
+    setNewSizeQty('');
+    setNewSizePrice('');
+    setNewSizeSellingPrice('');
+    setNewSizeImages(['']);
     setNewGalleryInput('');
     setBulkUrlsInput('');
     setShowBulkAdd(false);
@@ -402,7 +425,19 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
     }
   };
 
-  // Color handlers
+  // Color & Size stock sync helper
+  const syncTotalStockIfNeeded = (nextColors: ProductColor[], nextSizes: ProductSize[] = sizes) => {
+    const totalFromColors = computeTotalStockFromColors(nextColors);
+    if (totalFromColors !== null) {
+      setStockQuantity(totalFromColors);
+      return;
+    }
+    const totalFromSizes = computeTotalStockFromSizes(nextSizes);
+    if (totalFromSizes !== null) {
+      setStockQuantity(totalFromSizes);
+    }
+  };
+
   const handleAddColor = (name?: string, hex?: string) => {
     const colorName = (name !== undefined ? name : newColorName).trim();
     const colorHex = hex || newColorHex || '#111827';
@@ -414,47 +449,327 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
       addToast(`Color "${colorName}" is already added`, 'info');
       return;
     }
-    setColors(prev => [...prev, { name: colorName, hex: colorHex }]);
+
+    const parsedQty =
+      newColorQty.trim() !== '' && !isNaN(Number(newColorQty))
+        ? Math.max(0, Math.floor(Number(newColorQty)))
+        : undefined;
+    const parsedPrice =
+      newColorPrice.trim() !== '' && !isNaN(Number(newColorPrice)) && Number(newColorPrice) > 0
+        ? Number(newColorPrice)
+        : undefined;
+    const parsedSelling =
+      newColorSellingPrice.trim() !== '' &&
+      !isNaN(Number(newColorSellingPrice)) &&
+      Number(newColorSellingPrice) > 0
+        ? Number(newColorSellingPrice)
+        : undefined;
+    const validImages = Array.from(
+      new Set(newColorImages.map(u => u.trim()).filter(Boolean))
+    );
+
+    const newVariant: ProductColor = {
+      name: colorName,
+      hex: colorHex,
+      ...(parsedQty !== undefined ? { stockQuantity: parsedQty } : {}),
+      ...(parsedPrice !== undefined ? { price: parsedPrice } : {}),
+      ...(parsedSelling !== undefined ? { sellingPrice: parsedSelling } : {}),
+      ...(validImages.length > 0 ? { imageUrl: validImages[0], images: validImages } : {}),
+    };
+
+    const nextColors = [...colors, newVariant];
+    setColors(nextColors);
+    syncTotalStockIfNeeded(nextColors, sizes);
     setNewColorName('');
+    setNewColorQty('');
+    setNewColorPrice('');
+    setNewColorSellingPrice('');
+    setNewColorImages(['']);
   };
 
   const handleToggleColorPreset = (preset: { name: string; hex: string }) => {
-    if (colors.some(c => c.name.toLowerCase() === preset.name.toLowerCase())) {
-      setColors(prev => prev.filter(c => c.name.toLowerCase() !== preset.name.toLowerCase()));
-    } else {
-      setColors(prev => [...prev, preset]);
+    const exists = colors.some(c => c.name.toLowerCase() === preset.name.toLowerCase());
+    const nextColors = exists
+      ? colors.filter(c => c.name.toLowerCase() !== preset.name.toLowerCase())
+      : [...colors, { name: preset.name, hex: preset.hex }];
+    setColors(nextColors);
+    syncTotalStockIfNeeded(nextColors, sizes);
+  };
+
+  const handleUpdateColorVariant = (
+    index: number,
+    field: 'stockQuantity' | 'price' | 'sellingPrice' | 'hex' | 'name',
+    rawValue: string
+  ) => {
+    const nextColors = colors.map((col, idx) => {
+      if (idx !== index) return col;
+      if (field === 'stockQuantity') {
+        const nextCol = { ...col };
+        if (rawValue.trim() === '') {
+          delete nextCol.stockQuantity;
+        } else {
+          nextCol.stockQuantity = Math.max(0, Math.floor(Number(rawValue) || 0));
+        }
+        return nextCol;
+      }
+      if (field === 'price') {
+        const nextCol = { ...col };
+        const num = Number(rawValue);
+        if (rawValue.trim() === '' || isNaN(num) || num <= 0) {
+          delete nextCol.price;
+        } else {
+          nextCol.price = num;
+        }
+        return nextCol;
+      }
+      if (field === 'sellingPrice') {
+        const nextCol = { ...col };
+        const num = Number(rawValue);
+        if (rawValue.trim() === '' || isNaN(num) || num <= 0) {
+          delete nextCol.sellingPrice;
+        } else {
+          nextCol.sellingPrice = num;
+        }
+        return nextCol;
+      }
+      if (field === 'hex') {
+        return { ...col, hex: rawValue };
+      }
+      return { ...col, name: rawValue };
+    });
+    setColors(nextColors);
+    if (field === 'stockQuantity') {
+      syncTotalStockIfNeeded(nextColors, sizes);
     }
   };
 
-  const handleRemoveColor = (index: number) => {
-    setColors(prev => prev.filter((_, i) => i !== index));
+  const getEditableColorImages = (col: ProductColor): string[] => {
+    if (Array.isArray(col.images) && col.images.length > 0) return col.images;
+    if (col.imageUrl) return [col.imageUrl];
+    return [''];
   };
 
-  // Size handlers
+  const handleAddColorVariantImageSlot = (colorIdx: number) => {
+    setColors(prev =>
+      prev.map((col, idx) => {
+        if (idx !== colorIdx) return col;
+        const currentImgs = getEditableColorImages(col);
+        return { ...col, images: [...currentImgs, ''] };
+      })
+    );
+  };
+
+  const handleUpdateColorVariantImageSlot = (colorIdx: number, imgIdx: number, rawValue: string) => {
+    setColors(prev =>
+      prev.map((col, idx) => {
+        if (idx !== colorIdx) return col;
+        const currentImgs = [...getEditableColorImages(col)];
+        currentImgs[imgIdx] = rawValue;
+        const firstValid = currentImgs.map(u => u.trim()).find(Boolean);
+        const nextCol: ProductColor = {
+          ...col,
+          images: currentImgs,
+        };
+        if (firstValid) {
+          nextCol.imageUrl = firstValid;
+        } else {
+          delete nextCol.imageUrl;
+        }
+        return nextCol;
+      })
+    );
+  };
+
+  const handleRemoveColorVariantImageSlot = (colorIdx: number, imgIdx: number) => {
+    setColors(prev =>
+      prev.map((col, idx) => {
+        if (idx !== colorIdx) return col;
+        const currentImgs = [...getEditableColorImages(col)];
+        const nextImgs = currentImgs.length <= 1 ? [''] : currentImgs.filter((_, i) => i !== imgIdx);
+        const firstValid = nextImgs.map(u => u.trim()).find(Boolean);
+        const nextCol: ProductColor = {
+          ...col,
+          images: nextImgs,
+        };
+        if (firstValid) {
+          nextCol.imageUrl = firstValid;
+        } else {
+          delete nextCol.imageUrl;
+        }
+        return nextCol;
+      })
+    );
+  };
+
+  const handleRemoveColor = (index: number) => {
+    const nextColors = colors.filter((_, i) => i !== index);
+    setColors(nextColors);
+    syncTotalStockIfNeeded(nextColors, sizes);
+  };
+
+  // Size handlers (with per-size stockQuantity, price & multiple images support)
   const handleAddSize = (sizeVal?: string) => {
     const sizeName = (sizeVal !== undefined ? sizeVal : newSizeName).trim();
     if (!sizeName) {
       addToast('Please enter a size (e.g. M, L, XL)', 'error');
       return;
     }
-    if (sizes.some(s => s.toLowerCase() === sizeName.toLowerCase())) {
+    if (sizes.some(s => s.name.toLowerCase() === sizeName.toLowerCase())) {
       addToast(`Size "${sizeName}" is already added`, 'info');
       return;
     }
-    setSizes(prev => [...prev, sizeName]);
+
+    const parsedQty =
+      newSizeQty.trim() !== '' && !isNaN(Number(newSizeQty))
+        ? Math.max(0, Math.floor(Number(newSizeQty)))
+        : undefined;
+    const parsedPrice =
+      newSizePrice.trim() !== '' && !isNaN(Number(newSizePrice)) && Number(newSizePrice) > 0
+        ? Number(newSizePrice)
+        : undefined;
+    const parsedSelling =
+      newSizeSellingPrice.trim() !== '' &&
+      !isNaN(Number(newSizeSellingPrice)) &&
+      Number(newSizeSellingPrice) > 0
+        ? Number(newSizeSellingPrice)
+        : undefined;
+    const validImages = Array.from(
+      new Set(newSizeImages.map(u => u.trim()).filter(Boolean))
+    );
+
+    const newVariant: ProductSize = {
+      name: sizeName,
+      ...(parsedQty !== undefined ? { stockQuantity: parsedQty } : {}),
+      ...(parsedPrice !== undefined ? { price: parsedPrice } : {}),
+      ...(parsedSelling !== undefined ? { sellingPrice: parsedSelling } : {}),
+      ...(validImages.length > 0 ? { imageUrl: validImages[0], images: validImages } : {}),
+    };
+
+    const nextSizes = [...sizes, newVariant];
+    setSizes(nextSizes);
+    syncTotalStockIfNeeded(colors, nextSizes);
     setNewSizeName('');
+    setNewSizeQty('');
+    setNewSizePrice('');
+    setNewSizeSellingPrice('');
+    setNewSizeImages(['']);
   };
 
   const handleToggleSizePreset = (presetSize: string) => {
-    if (sizes.some(s => s.toLowerCase() === presetSize.toLowerCase())) {
-      setSizes(prev => prev.filter(s => s.toLowerCase() !== presetSize.toLowerCase()));
-    } else {
-      setSizes(prev => [...prev, presetSize]);
+    const exists = sizes.some(s => s.name.toLowerCase() === presetSize.toLowerCase());
+    const nextSizes = exists
+      ? sizes.filter(s => s.name.toLowerCase() !== presetSize.toLowerCase())
+      : [...sizes, { name: presetSize }];
+    setSizes(nextSizes);
+    syncTotalStockIfNeeded(colors, nextSizes);
+  };
+
+  const handleUpdateSizeVariant = (
+    index: number,
+    field: 'stockQuantity' | 'price' | 'sellingPrice' | 'name',
+    rawValue: string
+  ) => {
+    const nextSizes = sizes.map((sz, idx) => {
+      if (idx !== index) return sz;
+      if (field === 'stockQuantity') {
+        const nextSz = { ...sz };
+        if (rawValue.trim() === '') {
+          delete nextSz.stockQuantity;
+        } else {
+          nextSz.stockQuantity = Math.max(0, Math.floor(Number(rawValue) || 0));
+        }
+        return nextSz;
+      }
+      if (field === 'price') {
+        const nextSz = { ...sz };
+        const num = Number(rawValue);
+        if (rawValue.trim() === '' || isNaN(num) || num <= 0) {
+          delete nextSz.price;
+        } else {
+          nextSz.price = num;
+        }
+        return nextSz;
+      }
+      if (field === 'sellingPrice') {
+        const nextSz = { ...sz };
+        const num = Number(rawValue);
+        if (rawValue.trim() === '' || isNaN(num) || num <= 0) {
+          delete nextSz.sellingPrice;
+        } else {
+          nextSz.sellingPrice = num;
+        }
+        return nextSz;
+      }
+      return { ...sz, name: rawValue };
+    });
+    setSizes(nextSizes);
+    if (field === 'stockQuantity') {
+      syncTotalStockIfNeeded(colors, nextSizes);
     }
   };
 
+  const getEditableSizeImages = (sz: ProductSize): string[] => {
+    if (Array.isArray(sz.images) && sz.images.length > 0) return sz.images;
+    if (sz.imageUrl) return [sz.imageUrl];
+    return [''];
+  };
+
+  const handleAddSizeVariantImageSlot = (sizeIdx: number) => {
+    setSizes(prev =>
+      prev.map((sz, idx) => {
+        if (idx !== sizeIdx) return sz;
+        const currentImgs = getEditableSizeImages(sz);
+        return { ...sz, images: [...currentImgs, ''] };
+      })
+    );
+  };
+
+  const handleUpdateSizeVariantImageSlot = (sizeIdx: number, imgIdx: number, rawValue: string) => {
+    setSizes(prev =>
+      prev.map((sz, idx) => {
+        if (idx !== sizeIdx) return sz;
+        const currentImgs = [...getEditableSizeImages(sz)];
+        currentImgs[imgIdx] = rawValue;
+        const firstValid = currentImgs.map(u => u.trim()).find(Boolean);
+        const nextSz: ProductSize = {
+          ...sz,
+          images: currentImgs,
+        };
+        if (firstValid) {
+          nextSz.imageUrl = firstValid;
+        } else {
+          delete nextSz.imageUrl;
+        }
+        return nextSz;
+      })
+    );
+  };
+
+  const handleRemoveSizeVariantImageSlot = (sizeIdx: number, imgIdx: number) => {
+    setSizes(prev =>
+      prev.map((sz, idx) => {
+        if (idx !== sizeIdx) return sz;
+        const currentImgs = [...getEditableSizeImages(sz)];
+        const nextImgs = currentImgs.length <= 1 ? [''] : currentImgs.filter((_, i) => i !== imgIdx);
+        const firstValid = nextImgs.map(u => u.trim()).find(Boolean);
+        const nextSz: ProductSize = {
+          ...sz,
+          images: nextImgs,
+        };
+        if (firstValid) {
+          nextSz.imageUrl = firstValid;
+        } else {
+          delete nextSz.imageUrl;
+        }
+        return nextSz;
+      })
+    );
+  };
+
   const handleRemoveSize = (index: number) => {
-    setSizes(prev => prev.filter((_, i) => i !== index));
+    const nextSizes = sizes.filter((_, i) => i !== index);
+    setSizes(nextSizes);
+    syncTotalStockIfNeeded(colors, nextSizes);
   };
 
   if (!isOpen) return null;
@@ -499,6 +814,76 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
       ? categoryId
       : (categories.find(c => c.id !== 'all')?.id || 'cat-audio');
 
+    let pendingColors = [...colors];
+    if (
+      newColorName.trim() &&
+      !pendingColors.some(c => c.name.toLowerCase() === newColorName.trim().toLowerCase())
+    ) {
+      const pQty =
+        newColorQty.trim() !== '' && !isNaN(Number(newColorQty))
+          ? Math.max(0, Math.floor(Number(newColorQty)))
+          : undefined;
+      const pPrice =
+        newColorPrice.trim() !== '' && !isNaN(Number(newColorPrice)) && Number(newColorPrice) > 0
+          ? Number(newColorPrice)
+          : undefined;
+      const pSelling =
+        newColorSellingPrice.trim() !== '' &&
+        !isNaN(Number(newColorSellingPrice)) &&
+        Number(newColorSellingPrice) > 0
+          ? Number(newColorSellingPrice)
+          : undefined;
+      const pImgs = Array.from(new Set(newColorImages.map(u => u.trim()).filter(Boolean)));
+      pendingColors.push({
+        name: newColorName.trim(),
+        hex: newColorHex || '#111827',
+        ...(pQty !== undefined ? { stockQuantity: pQty } : {}),
+        ...(pPrice !== undefined ? { price: pPrice } : {}),
+        ...(pSelling !== undefined ? { sellingPrice: pSelling } : {}),
+        ...(pImgs.length > 0 ? { imageUrl: pImgs[0], images: pImgs } : {}),
+      });
+    }
+
+    let pendingSizes = [...sizes];
+    if (
+      newSizeName.trim() &&
+      !pendingSizes.some(s => s.name.toLowerCase() === newSizeName.trim().toLowerCase())
+    ) {
+      const pQty =
+        newSizeQty.trim() !== '' && !isNaN(Number(newSizeQty))
+          ? Math.max(0, Math.floor(Number(newSizeQty)))
+          : undefined;
+      const pPrice =
+        newSizePrice.trim() !== '' && !isNaN(Number(newSizePrice)) && Number(newSizePrice) > 0
+          ? Number(newSizePrice)
+          : undefined;
+      const pSelling =
+        newSizeSellingPrice.trim() !== '' &&
+        !isNaN(Number(newSizeSellingPrice)) &&
+        Number(newSizeSellingPrice) > 0
+          ? Number(newSizeSellingPrice)
+          : undefined;
+      const pImgs = Array.from(new Set(newSizeImages.map(u => u.trim()).filter(Boolean)));
+      pendingSizes.push({
+        name: newSizeName.trim(),
+        ...(pQty !== undefined ? { stockQuantity: pQty } : {}),
+        ...(pPrice !== undefined ? { price: pPrice } : {}),
+        ...(pSelling !== undefined ? { sellingPrice: pSelling } : {}),
+        ...(pImgs.length > 0 ? { imageUrl: pImgs[0], images: pImgs } : {}),
+      });
+    }
+
+    const sanitizedColors = normalizeProductColors(pendingColors);
+    const sanitizedSizes = normalizeProductSizes(pendingSizes);
+    const totalColorStock = computeTotalStockFromColors(sanitizedColors);
+    const totalSizeStock = computeTotalStockFromSizes(sanitizedSizes);
+    const finalStockQuantity =
+      totalColorStock !== null
+        ? totalColorStock
+        : totalSizeStock !== null
+        ? totalSizeStock
+        : Number(stockQuantity);
+
     if (productToEdit) {
       const ok = updateProduct(productToEdit.id, {
         title: title.trim(),
@@ -509,12 +894,12 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
         sellingPrice: regSellingPrice,
         currentPrice: activeCurrentPrice,
         originalPrice: regSellingPrice,
-        stockQuantity: Number(stockQuantity),
+        stockQuantity: finalStockQuantity,
         sku: finalSku,
         categoryId: finalCategoryId,
         images: allImages,
-        colors: colors.length > 0 ? colors : [],
-        sizes: sizes.length > 0 ? sizes : [],
+        colors: sanitizedColors.length > 0 ? sanitizedColors : [],
+        sizes: sanitizedSizes.length > 0 ? sanitizedSizes : [],
         isPublished,
         requireFullPayment,
         brand: brand.trim(),
@@ -537,12 +922,12 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
         sellingPrice: regSellingPrice,
         currentPrice: activeCurrentPrice,
         originalPrice: regSellingPrice,
-        stockQuantity: Number(stockQuantity),
+        stockQuantity: finalStockQuantity,
         sku: finalSku,
         categoryId: finalCategoryId,
         images: allImages,
-        colors: colors.length > 0 ? colors : [],
-        sizes: sizes.length > 0 ? sizes : [],
+        colors: sanitizedColors.length > 0 ? sanitizedColors : [],
+        sizes: sanitizedSizes.length > 0 ? sanitizedSizes : [],
         isPublished,
         requireFullPayment,
         brand: brand.trim(),
@@ -890,16 +1275,28 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
 
             {/* Stock Quantity */}
             <div>
-              <label className="block text-xs font-semibold text-gray-700 mb-1">
-                Stock Quantity (Units) *
-              </label>
+              <div className="flex items-center justify-between mb-1">
+                <label className="block text-xs font-semibold text-gray-700">
+                  Stock Quantity (Units) *
+                </label>
+                {computeTotalStockFromColors(colors) !== null && (
+                  <span className="text-[10px] font-bold text-purple-700 bg-purple-50 border border-purple-200 px-1.5 py-0.5 rounded">
+                    Auto-summed from colors
+                  </span>
+                )}
+              </div>
               <input
                 type="number"
                 min="0"
                 required
+                readOnly={computeTotalStockFromColors(colors) !== null}
                 value={stockQuantity}
                 onChange={e => setStockQuantity(Number(e.target.value))}
-                className="w-full px-3 py-2 text-xs border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:outline-none font-bold"
+                className={`w-full px-3 py-2 text-xs border rounded-lg focus:ring-2 focus:ring-blue-500 focus:outline-none font-bold ${
+                  computeTotalStockFromColors(colors) !== null
+                    ? 'border-purple-300 bg-purple-50/40 text-purple-900 cursor-not-allowed'
+                    : 'border-gray-300 bg-white text-gray-900'
+                }`}
               />
             </div>
 
@@ -1320,74 +1717,297 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
                 })}
               </div>
 
-              {/* Custom Color Input */}
-              <div className="flex flex-col sm:flex-row gap-2 pt-1">
-                <div className="flex items-center gap-2 flex-1">
-                  <div className="relative flex items-center">
+              {/* Custom Color Input (with optional per-color Quantity, Price & Image Link) */}
+              <div className="p-3 bg-white rounded-xl border border-purple-200/80 space-y-2.5">
+                <div className="text-[11px] font-bold text-gray-700">
+                  Add Color Variant (Optional Qty, Separate Price & Color Image Link)
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center">
+                  <div className="sm:col-span-5 flex items-center gap-2">
                     <input
                       type="color"
                       value={newColorHex}
                       onChange={e => setNewColorHex(e.target.value)}
-                      className="w-9 h-9 p-0.5 rounded-lg border border-gray-300 cursor-pointer bg-white"
+                      className="w-9 h-9 p-0.5 rounded-lg border border-gray-300 cursor-pointer bg-white shrink-0"
                       title="Select Hex Color"
                     />
+                    <input
+                      type="text"
+                      value={newColorName}
+                      onChange={e => setNewColorName(e.target.value)}
+                      onKeyDown={e => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          handleAddColor();
+                        }
+                      }}
+                      placeholder="Color name (e.g. Black, Blue)"
+                      className="w-full px-3 py-2 text-xs border border-gray-300 rounded-lg focus:ring-2 focus:ring-purple-500 focus:outline-none"
+                    />
                   </div>
-                  <input
-                    type="text"
-                    value={newColorName}
-                    onChange={e => setNewColorName(e.target.value)}
-                    onKeyDown={e => {
-                      if (e.key === 'Enter') {
-                        e.preventDefault();
-                        handleAddColor();
-                      }
-                    }}
-                    placeholder="Custom color name (e.g. Lavender, Rose Gold)"
-                    className="flex-1 px-3 py-2 text-xs border border-gray-300 rounded-lg focus:ring-2 focus:ring-purple-500 focus:outline-none"
-                  />
+                  <div className="sm:col-span-2">
+                    <input
+                      type="number"
+                      min="0"
+                      step="1"
+                      value={newColorQty}
+                      onChange={e => setNewColorQty(e.target.value)}
+                      placeholder="Qty (pcs)"
+                      title="Color stock quantity (optional)"
+                      className="w-full px-2.5 py-2 text-xs font-mono font-bold border border-gray-300 rounded-lg focus:ring-2 focus:ring-purple-500 focus:outline-none"
+                    />
+                  </div>
+                  <div className="sm:col-span-2">
+                    <input
+                      type="number"
+                      min="1"
+                      step="1"
+                      value={newColorPrice}
+                      onChange={e => setNewColorPrice(e.target.value)}
+                      placeholder={`Price (৳${currentPrice || price || 'base'})`}
+                      title="Variant active selling price (optional)"
+                      className="w-full px-2.5 py-2 text-xs font-mono font-bold border border-gray-300 rounded-lg focus:ring-2 focus:ring-purple-500 focus:outline-none"
+                    />
+                  </div>
+                  <div className="sm:col-span-3 flex gap-1.5">
+                    <input
+                      type="number"
+                      min="1"
+                      step="1"
+                      value={newColorSellingPrice}
+                      onChange={e => setNewColorSellingPrice(e.target.value)}
+                      placeholder="MRP (৳)"
+                      title="Optional Regular / MRP price for this color"
+                      className="w-24 px-2.5 py-2 text-xs font-mono border border-gray-300 rounded-lg focus:ring-2 focus:ring-purple-500 focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => handleAddColor()}
+                      className="flex-1 px-3 py-2 bg-purple-600 hover:bg-purple-700 text-white rounded-lg text-xs font-bold flex items-center justify-center gap-1 transition-colors cursor-pointer shrink-0"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>Add</span>
+                    </button>
+                  </div>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => handleAddColor()}
-                  className="px-3 py-2 bg-purple-600 hover:bg-purple-700 text-white rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  <span>Add Color</span>
-                </button>
-              </div>
-
-              {/* Added Colors List */}
-              {colors.length > 0 && (
-                <div className="p-3 bg-white rounded-xl border border-gray-200 space-y-2">
-                  <div className="text-[11px] font-semibold text-gray-500">
-                    Configured Colors ({colors.length}):
+                <div className="space-y-1.5 pt-0.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[10px] font-bold text-purple-800 uppercase tracking-wide">
+                      Color Images ({newColorImages.filter(u => u.trim()).length} added)
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setNewColorImages(prev => [...prev, ''])}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-purple-100 hover:bg-purple-200 text-purple-800 text-[10px] font-bold transition-colors cursor-pointer"
+                    >
+                      <Plus className="w-3 h-3" />
+                      <span>Add More URL</span>
+                    </button>
                   </div>
-                  <div className="flex flex-wrap gap-2">
-                    {colors.map((c, index) => (
-                      <div
-                        key={`${c.name}-${index}`}
-                        className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-gray-50 border border-gray-200 text-xs font-semibold text-gray-800"
-                      >
-                        <span
-                          className="w-3.5 h-3.5 rounded-full border border-black/20 shrink-0"
-                          style={{ backgroundColor: c.hex || '#111827' }}
+                  {newColorImages.map((imgVal, imgIdx) => (
+                    <div key={imgIdx} className="flex items-center gap-1.5">
+                      <div className="relative flex-1">
+                        <Link className="w-3.5 h-3.5 text-purple-500 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                        <input
+                          type="url"
+                          value={imgVal}
+                          onChange={e => {
+                            const val = e.target.value;
+                            setNewColorImages(prev => prev.map((item, i) => (i === imgIdx ? val : item)));
+                          }}
+                          placeholder={`Color Image URL #${imgIdx + 1} (optional)`}
+                          className="w-full pl-8 pr-3 py-1.5 text-xs font-mono border border-gray-300 rounded-lg focus:ring-2 focus:ring-purple-500 focus:outline-none"
                         />
-                        <span>{c.name}</span>
-                        {index === 0 && (
-                          <span className="text-[9px] font-bold text-purple-700 bg-purple-100 px-1.5 py-0.5 rounded">
-                            Default
-                          </span>
-                        )}
+                      </div>
+                      {imgVal.trim() && (
+                        <img
+                          src={imgVal.trim()}
+                          alt={`Color preview ${imgIdx + 1}`}
+                          className="w-8 h-8 rounded-lg object-cover border border-purple-200 bg-gray-100 shrink-0"
+                        />
+                      )}
+                      {imgIdx === newColorImages.length - 1 && (
                         <button
                           type="button"
-                          onClick={() => handleRemoveColor(index)}
-                          className="text-gray-400 hover:text-red-500 transition-colors ml-1 cursor-pointer"
-                          title="Remove color"
+                          onClick={() => setNewColorImages(prev => [...prev, ''])}
+                          className="p-1.5 rounded-lg bg-purple-50 hover:bg-purple-100 text-purple-700 border border-purple-200 transition-colors cursor-pointer shrink-0"
+                          title="Add another color image URL"
+                        >
+                          <Plus className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                      {(newColorImages.length > 1 || imgVal.trim() !== '') && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setNewColorImages(prev =>
+                              prev.length <= 1 ? [''] : prev.filter((_, i) => i !== imgIdx)
+                            )
+                          }
+                          className="p-1.5 rounded-lg text-gray-400 hover:text-rose-600 hover:bg-rose-50 transition-colors cursor-pointer shrink-0"
+                          title="Remove image URL"
                         >
                           <X className="w-3.5 h-3.5" />
                         </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              {/* Added Colors List (Editable per-color Stock Quantity, Price & Multiple Images) */}
+              {colors.length > 0 && (
+                <div className="p-3.5 bg-white rounded-xl border border-gray-200 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="text-[11px] font-bold text-gray-700">
+                      Configured Color Variants ({colors.length}):
+                    </div>
+                    <span className="text-[10px] text-purple-700 font-medium">
+                      Leave Price/MRP blank to use product base price (৳{currentPrice || price || 0})
+                    </span>
+                  </div>
+                  <div className="space-y-2">
+                    {colors.map((c, index) => {
+                      const colorImgList = getEditableColorImages(c);
+                      const validImgCount = colorImgList.filter(u => u.trim()).length;
+                      return (
+                      <div
+                        key={`${c.name}-${index}`}
+                        className="p-2.5 rounded-xl bg-slate-50 border border-gray-200 space-y-2"
+                      >
+                        <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-center">
+                          <div className="sm:col-span-4 flex items-center gap-2 min-w-0">
+                            <input
+                              type="color"
+                              value={c.hex || '#111827'}
+                              onChange={e => handleUpdateColorVariant(index, 'hex', e.target.value)}
+                              className="w-6 h-6 p-0 rounded border border-gray-300 cursor-pointer bg-white shrink-0"
+                              title="Change color swatch"
+                            />
+                            <span className="text-xs font-bold text-gray-900 truncate">{c.name}</span>
+                            {index === 0 && (
+                              <span className="text-[9px] font-bold text-purple-700 bg-purple-100 px-1.5 py-0.5 rounded shrink-0">
+                                Default
+                              </span>
+                            )}
+                          </div>
+
+                          <div className="sm:col-span-2">
+                            <label className="block text-[9px] font-bold text-gray-500 uppercase mb-0.5">
+                              Quantity (pcs)
+                            </label>
+                            <input
+                              type="number"
+                              min="0"
+                              step="1"
+                              value={c.stockQuantity !== undefined ? c.stockQuantity : ''}
+                              onChange={e => handleUpdateColorVariant(index, 'stockQuantity', e.target.value)}
+                              placeholder="Global stock"
+                              className="w-full px-2 py-1 text-xs font-mono font-bold bg-white border border-gray-300 rounded-md focus:ring-1 focus:ring-purple-500 focus:outline-none"
+                            />
+                          </div>
+
+                          <div className="sm:col-span-3">
+                            <label className="block text-[9px] font-bold text-blue-700 uppercase mb-0.5">
+                              Variant Price (৳)
+                            </label>
+                            <input
+                              type="number"
+                              min="1"
+                              step="1"
+                              value={c.price !== undefined ? c.price : ''}
+                              onChange={e => handleUpdateColorVariant(index, 'price', e.target.value)}
+                              placeholder={`Base: ৳${currentPrice || price || 0}`}
+                              className="w-full px-2 py-1 text-xs font-mono font-bold bg-white border border-blue-200 rounded-md focus:ring-1 focus:ring-blue-500 focus:outline-none text-blue-900"
+                            />
+                          </div>
+
+                          <div className="sm:col-span-2">
+                            <label className="block text-[9px] font-bold text-gray-500 uppercase mb-0.5">
+                              Regular MRP (৳)
+                            </label>
+                            <input
+                              type="number"
+                              min="1"
+                              step="1"
+                              value={c.sellingPrice !== undefined ? c.sellingPrice : ''}
+                              onChange={e => handleUpdateColorVariant(index, 'sellingPrice', e.target.value)}
+                              placeholder={sellingPrice !== '' ? `৳${sellingPrice}` : 'Optional'}
+                              className="w-full px-2 py-1 text-xs font-mono bg-white border border-gray-300 rounded-md focus:ring-1 focus:ring-purple-500 focus:outline-none"
+                            />
+                          </div>
+
+                          <div className="sm:col-span-1 flex justify-end">
+                            <button
+                              type="button"
+                              onClick={() => handleRemoveColor(index)}
+                              className="p-1.5 rounded-lg text-gray-400 hover:text-rose-600 hover:bg-rose-50 transition-colors cursor-pointer"
+                              title="Remove color"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="pt-1.5 border-t border-gray-200/70 space-y-1.5">
+                          <div className="flex items-center justify-between">
+                            <span className="text-[10px] font-bold text-purple-800">
+                              Color &ldquo;{c.name}&rdquo; Image URLs ({validImgCount})
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => handleAddColorVariantImageSlot(index)}
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-purple-100 hover:bg-purple-200 text-purple-800 text-[10px] font-bold transition-colors cursor-pointer"
+                            >
+                              <Plus className="w-3 h-3" />
+                              <span>Add Image</span>
+                            </button>
+                          </div>
+                          {colorImgList.map((imgUrlVal, imgIdx) => (
+                            <div key={imgIdx} className="flex items-center gap-1.5">
+                              <div className="relative flex-1">
+                                <ImageIcon className="w-3.5 h-3.5 text-purple-500 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                                <input
+                                  type="url"
+                                  value={imgUrlVal}
+                                  onChange={e => handleUpdateColorVariantImageSlot(index, imgIdx, e.target.value)}
+                                  placeholder={`Color "${c.name}" image #${imgIdx + 1} URL (optional)`}
+                                  className="w-full pl-8 pr-2.5 py-1 text-[11px] font-mono bg-white border border-gray-300 rounded-md focus:ring-1 focus:ring-purple-500 focus:outline-none"
+                                />
+                              </div>
+                              {imgUrlVal.trim() && (
+                                <img
+                                  src={imgUrlVal.trim()}
+                                  alt={`${c.name} variant ${imgIdx + 1}`}
+                                  className="w-7 h-7 rounded-md object-cover border border-purple-200 bg-white shrink-0"
+                                />
+                              )}
+                              {imgIdx === colorImgList.length - 1 && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleAddColorVariantImageSlot(index)}
+                                  className="p-1 rounded-md bg-purple-50 hover:bg-purple-100 text-purple-700 border border-purple-200 transition-colors cursor-pointer shrink-0"
+                                  title="Add another image URL"
+                                >
+                                  <Plus className="w-3.5 h-3.5" />
+                                </button>
+                              )}
+                              {(colorImgList.length > 1 || imgUrlVal.trim() !== '') && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleRemoveColorVariantImageSlot(index, imgIdx)}
+                                  className="p-1 rounded-md text-gray-400 hover:text-rose-600 hover:bg-rose-50 transition-colors cursor-pointer shrink-0"
+                                  title="Remove image URL"
+                                >
+                                  <X className="w-3.5 h-3.5" />
+                                </button>
+                              )}
+                            </div>
+                          ))}
+                        </div>
                       </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 </div>
               )}
@@ -1402,7 +2022,7 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
                   <span>Size Options</span>
                   {sizes.length > 0 && (
                     <span className="text-[10px] text-emerald-600 font-bold bg-emerald-50 px-2 py-0.5 rounded-full border border-emerald-200">
-                      Default: {sizes[0]}
+                      Default: {sizes[0].name}
                     </span>
                   )}
                 </label>
@@ -1413,7 +2033,7 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
               <div className="flex flex-wrap gap-1.5 items-center">
                 <span className="text-[10px] font-semibold text-gray-500 mr-1">Presets:</span>
                 {POPULAR_SIZES.map(presetSize => {
-                  const isSelected = sizes.some(s => s.toLowerCase() === presetSize.toLowerCase());
+                  const isSelected = sizes.some(s => s.name.toLowerCase() === presetSize.toLowerCase());
                   return (
                     <button
                       type="button"
@@ -1436,59 +2056,285 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
                 })}
               </div>
 
-              {/* Custom Size Input */}
-              <div className="flex gap-2 pt-1">
-                <input
-                  type="text"
-                  value={newSizeName}
-                  onChange={e => setNewSizeName(e.target.value)}
-                  onKeyDown={e => {
-                    if (e.key === 'Enter') {
-                      e.preventDefault();
-                      handleAddSize();
-                    }
-                  }}
-                  placeholder="Custom size (e.g. 42mm, 128GB, 40, XL, Free Size)"
-                  className="flex-1 px-3 py-2 text-xs border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:outline-none"
-                />
-                <button
-                  type="button"
-                  onClick={() => handleAddSize()}
-                  className="px-3 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  <span>Add Size</span>
-                </button>
-              </div>
-
-              {/* Added Sizes List */}
-              {sizes.length > 0 && (
-                <div className="p-3 bg-white rounded-xl border border-gray-200 space-y-2">
-                  <div className="text-[11px] font-semibold text-gray-500">
-                    Configured Sizes ({sizes.length}):
+              {/* Custom Size Input (with optional per-size Quantity, Price & Image Link) */}
+              <div className="p-3 bg-white rounded-xl border border-blue-200/80 space-y-2.5">
+                <div className="text-[11px] font-bold text-gray-700">
+                  Add Size Variant (Optional Qty, Separate Price & Size Image Link)
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center">
+                  <div className="sm:col-span-5">
+                    <input
+                      type="text"
+                      value={newSizeName}
+                      onChange={e => setNewSizeName(e.target.value)}
+                      onKeyDown={e => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          handleAddSize();
+                        }
+                      }}
+                      placeholder="Size name (e.g. 42mm, 128GB, XL)"
+                      className="w-full px-3 py-2 text-xs border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:outline-none"
+                    />
                   </div>
-                  <div className="flex flex-wrap gap-2">
-                    {sizes.map((s, index) => (
-                      <div
-                        key={`${s}-${index}`}
-                        className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-gray-50 border border-gray-200 text-xs font-semibold text-gray-800"
-                      >
-                        <span>{s}</span>
-                        {index === 0 && (
-                          <span className="text-[9px] font-bold text-blue-700 bg-blue-100 px-1.5 py-0.5 rounded">
-                            Default
-                          </span>
-                        )}
+                  <div className="sm:col-span-2">
+                    <input
+                      type="number"
+                      min="0"
+                      step="1"
+                      value={newSizeQty}
+                      onChange={e => setNewSizeQty(e.target.value)}
+                      placeholder="Qty (pcs)"
+                      title="Size stock quantity (optional)"
+                      className="w-full px-2.5 py-2 text-xs font-mono font-bold border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:outline-none"
+                    />
+                  </div>
+                  <div className="sm:col-span-2">
+                    <input
+                      type="number"
+                      min="1"
+                      step="1"
+                      value={newSizePrice}
+                      onChange={e => setNewSizePrice(e.target.value)}
+                      placeholder={`Price (৳${currentPrice || price || 'base'})`}
+                      title="Variant active selling price (optional)"
+                      className="w-full px-2.5 py-2 text-xs font-mono font-bold border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:outline-none"
+                    />
+                  </div>
+                  <div className="sm:col-span-3 flex gap-1.5">
+                    <input
+                      type="number"
+                      min="1"
+                      step="1"
+                      value={newSizeSellingPrice}
+                      onChange={e => setNewSizeSellingPrice(e.target.value)}
+                      placeholder="MRP (৳)"
+                      title="Optional Regular / MRP price for this size"
+                      className="w-24 px-2.5 py-2 text-xs font-mono border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => handleAddSize()}
+                      className="flex-1 px-3 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-xs font-bold flex items-center justify-center gap-1 transition-colors cursor-pointer shrink-0"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>Add</span>
+                    </button>
+                  </div>
+                </div>
+                <div className="space-y-1.5 pt-0.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[10px] font-bold text-blue-800 uppercase tracking-wide">
+                      Size Images ({newSizeImages.filter(u => u.trim()).length} added)
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setNewSizeImages(prev => [...prev, ''])}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-blue-100 hover:bg-blue-200 text-blue-800 text-[10px] font-bold transition-colors cursor-pointer"
+                    >
+                      <Plus className="w-3 h-3" />
+                      <span>Add More URL</span>
+                    </button>
+                  </div>
+                  {newSizeImages.map((imgVal, imgIdx) => (
+                    <div key={imgIdx} className="flex items-center gap-1.5">
+                      <div className="relative flex-1">
+                        <Link className="w-3.5 h-3.5 text-blue-500 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                        <input
+                          type="url"
+                          value={imgVal}
+                          onChange={e => {
+                            const val = e.target.value;
+                            setNewSizeImages(prev => prev.map((item, i) => (i === imgIdx ? val : item)));
+                          }}
+                          placeholder={`Size Image URL #${imgIdx + 1} (optional)`}
+                          className="w-full pl-8 pr-3 py-1.5 text-xs font-mono border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:outline-none"
+                        />
+                      </div>
+                      {imgVal.trim() && (
+                        <img
+                          src={imgVal.trim()}
+                          alt={`Size preview ${imgIdx + 1}`}
+                          className="w-8 h-8 rounded-lg object-cover border border-blue-200 bg-gray-100 shrink-0"
+                        />
+                      )}
+                      {imgIdx === newSizeImages.length - 1 && (
                         <button
                           type="button"
-                          onClick={() => handleRemoveSize(index)}
-                          className="text-gray-400 hover:text-red-500 transition-colors ml-1 cursor-pointer"
-                          title="Remove size"
+                          onClick={() => setNewSizeImages(prev => [...prev, ''])}
+                          className="p-1.5 rounded-lg bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 transition-colors cursor-pointer shrink-0"
+                          title="Add another size image URL"
+                        >
+                          <Plus className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                      {(newSizeImages.length > 1 || imgVal.trim() !== '') && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setNewSizeImages(prev =>
+                              prev.length <= 1 ? [''] : prev.filter((_, i) => i !== imgIdx)
+                            )
+                          }
+                          className="p-1.5 rounded-lg text-gray-400 hover:text-rose-600 hover:bg-rose-50 transition-colors cursor-pointer shrink-0"
+                          title="Remove image URL"
                         >
                           <X className="w-3.5 h-3.5" />
                         </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              {/* Added Sizes List (Editable per-size Stock Quantity, Price & Multiple Images) */}
+              {sizes.length > 0 && (
+                <div className="p-3.5 bg-white rounded-xl border border-gray-200 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="text-[11px] font-bold text-gray-700">
+                      Configured Size Variants ({sizes.length}):
+                    </div>
+                    <span className="text-[10px] text-blue-700 font-medium">
+                      Leave Price/MRP blank to use product/color price (৳{currentPrice || price || 0})
+                    </span>
+                  </div>
+                  <div className="space-y-2">
+                    {sizes.map((sz, index) => {
+                      const sizeImgList = getEditableSizeImages(sz);
+                      const validImgCount = sizeImgList.filter(u => u.trim()).length;
+                      return (
+                      <div
+                        key={`${sz.name}-${index}`}
+                        className="p-2.5 rounded-xl bg-slate-50 border border-gray-200 space-y-2"
+                      >
+                        <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-center">
+                          <div className="sm:col-span-4 flex items-center gap-2 min-w-0">
+                            <span className="px-2 py-0.5 rounded-md bg-blue-50 border border-blue-200 text-xs font-bold text-blue-900 truncate">
+                              {sz.name}
+                            </span>
+                            {index === 0 && (
+                              <span className="text-[9px] font-bold text-blue-700 bg-blue-100 px-1.5 py-0.5 rounded shrink-0">
+                                Default
+                              </span>
+                            )}
+                          </div>
+
+                          <div className="sm:col-span-2">
+                            <label className="block text-[9px] font-bold text-gray-500 uppercase mb-0.5">
+                              Quantity (pcs)
+                            </label>
+                            <input
+                              type="number"
+                              min="0"
+                              step="1"
+                              value={sz.stockQuantity !== undefined ? sz.stockQuantity : ''}
+                              onChange={e => handleUpdateSizeVariant(index, 'stockQuantity', e.target.value)}
+                              placeholder="Global stock"
+                              className="w-full px-2 py-1 text-xs font-mono font-bold bg-white border border-gray-300 rounded-md focus:ring-1 focus:ring-blue-500 focus:outline-none"
+                            />
+                          </div>
+
+                          <div className="sm:col-span-3">
+                            <label className="block text-[9px] font-bold text-blue-700 uppercase mb-0.5">
+                              Variant Price (৳)
+                            </label>
+                            <input
+                              type="number"
+                              min="1"
+                              step="1"
+                              value={sz.price !== undefined ? sz.price : ''}
+                              onChange={e => handleUpdateSizeVariant(index, 'price', e.target.value)}
+                              placeholder={`Base: ৳${currentPrice || price || 0}`}
+                              className="w-full px-2 py-1 text-xs font-mono font-bold bg-white border border-blue-200 rounded-md focus:ring-1 focus:ring-blue-500 focus:outline-none text-blue-900"
+                            />
+                          </div>
+
+                          <div className="sm:col-span-2">
+                            <label className="block text-[9px] font-bold text-gray-500 uppercase mb-0.5">
+                              Regular MRP (৳)
+                            </label>
+                            <input
+                              type="number"
+                              min="1"
+                              step="1"
+                              value={sz.sellingPrice !== undefined ? sz.sellingPrice : ''}
+                              onChange={e => handleUpdateSizeVariant(index, 'sellingPrice', e.target.value)}
+                              placeholder={sellingPrice !== '' ? `৳${sellingPrice}` : 'Optional'}
+                              className="w-full px-2 py-1 text-xs font-mono bg-white border border-gray-300 rounded-md focus:ring-1 focus:ring-blue-500 focus:outline-none"
+                            />
+                          </div>
+
+                          <div className="sm:col-span-1 flex justify-end">
+                            <button
+                              type="button"
+                              onClick={() => handleRemoveSize(index)}
+                              className="p-1.5 rounded-lg text-gray-400 hover:text-rose-600 hover:bg-rose-50 transition-colors cursor-pointer"
+                              title="Remove size"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="pt-1.5 border-t border-gray-200/70 space-y-1.5">
+                          <div className="flex items-center justify-between">
+                            <span className="text-[10px] font-bold text-blue-800">
+                              Size &ldquo;{sz.name}&rdquo; Image URLs ({validImgCount})
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => handleAddSizeVariantImageSlot(index)}
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-blue-100 hover:bg-blue-200 text-blue-800 text-[10px] font-bold transition-colors cursor-pointer"
+                            >
+                              <Plus className="w-3 h-3" />
+                              <span>Add Image</span>
+                            </button>
+                          </div>
+                          {sizeImgList.map((imgUrlVal, imgIdx) => (
+                            <div key={imgIdx} className="flex items-center gap-1.5">
+                              <div className="relative flex-1">
+                                <ImageIcon className="w-3.5 h-3.5 text-blue-500 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                                <input
+                                  type="url"
+                                  value={imgUrlVal}
+                                  onChange={e => handleUpdateSizeVariantImageSlot(index, imgIdx, e.target.value)}
+                                  placeholder={`Size "${sz.name}" image #${imgIdx + 1} URL (optional)`}
+                                  className="w-full pl-8 pr-2.5 py-1 text-[11px] font-mono bg-white border border-gray-300 rounded-md focus:ring-1 focus:ring-blue-500 focus:outline-none"
+                                />
+                              </div>
+                              {imgUrlVal.trim() && (
+                                <img
+                                  src={imgUrlVal.trim()}
+                                  alt={`${sz.name} variant ${imgIdx + 1}`}
+                                  className="w-7 h-7 rounded-md object-cover border border-blue-200 bg-white shrink-0"
+                                />
+                              )}
+                              {imgIdx === sizeImgList.length - 1 && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleAddSizeVariantImageSlot(index)}
+                                  className="p-1 rounded-md bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 transition-colors cursor-pointer shrink-0"
+                                  title="Add another image URL"
+                                >
+                                  <Plus className="w-3.5 h-3.5" />
+                                </button>
+                              )}
+                              {(sizeImgList.length > 1 || imgUrlVal.trim() !== '') && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleRemoveSizeVariantImageSlot(index, imgIdx)}
+                                  className="p-1 rounded-md text-gray-400 hover:text-rose-600 hover:bg-rose-50 transition-colors cursor-pointer shrink-0"
+                                  title="Remove image URL"
+                                >
+                                  <X className="w-3.5 h-3.5" />
+                                </button>
+                              )}
+                            </div>
+                          ))}
+                        </div>
                       </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 </div>
               )}
@@ -1603,33 +2449,51 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
               </label>
             </div>
 
-            {/* Facebook Auto-Post Checkbox */}
-            <div className="sm:col-span-2 flex items-center justify-between p-3.5 rounded-xl bg-blue-50/70 border border-blue-200">
-              <div className="flex items-center gap-3">
-                <div className="w-9 h-9 rounded-xl bg-blue-600 text-white flex items-center justify-center font-black text-sm shadow-xs shrink-0">
+            {/* Facebook Auto-Post Info / Optional Manual Publish on Edit */}
+            {productToEdit ? (
+              <div className="sm:col-span-2 flex items-center justify-between p-3.5 rounded-xl bg-blue-50/70 border border-blue-200">
+                <div className="flex items-center gap-3">
+                  <div className="w-9 h-9 rounded-xl bg-blue-600 text-white flex items-center justify-center font-black text-sm shadow-xs shrink-0">
+                    f
+                  </div>
+                  <div>
+                    <span className="text-xs font-bold text-gray-900 block">
+                      Publish Immediately to Facebook Page ({facebookConfig?.pageName || 'X E E R O O'})
+                    </span>
+                    <span className="text-[11px] text-gray-500">
+                      {postToFacebook
+                        ? 'Manual Instant Post ON: Saving will publish this product to Facebook right away.'
+                        : 'OFF (Recommended): Saving will not post immediately — website cycle will handle auto-posting.'}
+                    </span>
+                  </div>
+                </div>
+                <label className="relative inline-flex items-center cursor-pointer shrink-0 ml-3">
+                  <input
+                    type="checkbox"
+                    checked={postToFacebook}
+                    onChange={e => setPostToFacebook(e.target.checked)}
+                    className="sr-only peer"
+                  />
+                  <div className="w-11 h-6 bg-gray-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-blue-600"></div>
+                </label>
+              </div>
+            ) : (
+              <div className="sm:col-span-2 flex items-center gap-3 p-3.5 rounded-xl bg-indigo-50/70 border border-indigo-200">
+                <div className="w-9 h-9 rounded-xl bg-indigo-600 text-white flex items-center justify-center font-black text-sm shadow-xs shrink-0">
                   f
                 </div>
                 <div>
-                  <span className="text-xs font-bold text-gray-900 block">
-                    Publish to Facebook Page ({facebookConfig?.pageName || 'X E E R O O'})
+                  <span className="text-xs font-bold text-indigo-950 block">
+                    Website Facebook Auto-Post Cycle ({facebookConfig?.pageName || 'X E E R O O'})
                   </span>
-                  <span className="text-[11px] text-gray-500">
-                    {postToFacebook
-                      ? 'Enabled: Product photo, price, details, and order link will be posted to Facebook Page.'
-                      : 'Disabled: Product will not be posted to Facebook.'}
+                  <span className="text-[11px] text-indigo-800/80">
+                    {facebookConfig?.enabled && facebookConfig?.autoPostInStock !== false
+                      ? 'প্রোডাক্ট যোগ করার সাথে সাথে ফেসবুকে পোস্ট হবে না — ওয়েবসাইটের অটো-পোস্ট সাইকেল অনুযায়ী স্টকে থাকলে পর্যায়ক্রমে স্বয়ংক্রিয়ভাবে পোস্ট হবে।'
+                      : 'প্রোডাক্ট শুধুমাত্র ওয়েবসাইটে সেভ হবে (সাথে সাথে ফেসবুকে পোস্ট হবে না)।'}
                   </span>
                 </div>
               </div>
-              <label className="relative inline-flex items-center cursor-pointer shrink-0 ml-3">
-                <input
-                  type="checkbox"
-                  checked={postToFacebook}
-                  onChange={e => setPostToFacebook(e.target.checked)}
-                  className="sr-only peer"
-                />
-                <div className="w-11 h-6 bg-gray-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-blue-600"></div>
-              </label>
-            </div>
+            )}
           </div>
 
           {/* Footer Actions */}

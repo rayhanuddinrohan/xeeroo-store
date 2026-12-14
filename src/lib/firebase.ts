@@ -22,9 +22,12 @@ import {
   query,
   where,
   limit,
+  runTransaction,
 } from "firebase/firestore";
 import { Product, User, Category, Order, OrderStatus, BannerSlide, AppNotification, UserRole, TelegramConfig, FacebookConfig } from "../types";
 import { getProductShortCode, generateAlphanumericId, isAlphanumericProductId } from "../utils/productUrl";
+import { normalizeProductColors, normalizeProductSizes } from "../utils/productVariants";
+import { DEFAULT_FACEBOOK_CONFIG } from "../utils/facebook";
 import firebaseAppletConfig from "../../firebase-applet-config.json";
 
 // Web app's Firebase configuration loaded from provisioned firebase-applet-config.json
@@ -493,8 +496,8 @@ export const saveFirestoreProduct = async (product: Product): Promise<boolean> =
       features: product.features || [],
       requireFullPayment: Boolean(product.requireFullPayment),
     };
-    if (Array.isArray(product.colors)) cleanPayload.colors = product.colors;
-    if (Array.isArray(product.sizes)) cleanPayload.sizes = product.sizes;
+    if (Array.isArray(product.colors)) cleanPayload.colors = normalizeProductColors(product.colors);
+    if (Array.isArray(product.sizes)) cleanPayload.sizes = normalizeProductSizes(product.sizes);
     if (product.suggestedPrice !== undefined) cleanPayload.suggestedPrice = Number(product.suggestedPrice);
     if (product.inStock !== undefined) cleanPayload.inStock = Boolean(product.inStock);
     if (product.variants !== undefined) cleanPayload.variants = product.variants;
@@ -631,8 +634,8 @@ export const subscribeToFirestoreProducts = (
             suggestedPrice: data.suggestedPrice !== undefined ? Number(data.suggestedPrice) : undefined,
             inStock: data.inStock !== undefined ? Boolean(data.inStock) : undefined,
             variants: Array.isArray(data.variants) ? data.variants : undefined,
-            colors: Array.isArray(data.colors) ? data.colors : undefined,
-            sizes: Array.isArray(data.sizes) ? data.sizes : undefined,
+            colors: Array.isArray(data.colors) ? normalizeProductColors(data.colors) : undefined,
+            sizes: Array.isArray(data.sizes) ? normalizeProductSizes(data.sizes) : undefined,
             requireFullPayment: Boolean(data.requireFullPayment),
             facebookPostId: data.facebookPostId || undefined,
             facebookPostUrl: data.facebookPostUrl || undefined,
@@ -732,8 +735,8 @@ export const fetchFirestoreProducts = async (): Promise<Product[]> => {
           suggestedPrice: data.suggestedPrice !== undefined ? Number(data.suggestedPrice) : undefined,
           inStock: data.inStock !== undefined ? Boolean(data.inStock) : undefined,
           variants: Array.isArray(data.variants) ? data.variants : undefined,
-          colors: Array.isArray(data.colors) ? data.colors : undefined,
-          sizes: Array.isArray(data.sizes) ? data.sizes : undefined,
+          colors: Array.isArray(data.colors) ? normalizeProductColors(data.colors) : undefined,
+          sizes: Array.isArray(data.sizes) ? normalizeProductSizes(data.sizes) : undefined,
           requireFullPayment: Boolean(data.requireFullPayment),
           facebookPostId: data.facebookPostId || undefined,
           facebookPostUrl: data.facebookPostUrl || undefined,
@@ -805,8 +808,8 @@ export const fetchFirestoreProductByIdentifier = async (identifier: string): Pro
       suggestedPrice: data.suggestedPrice !== undefined ? Number(data.suggestedPrice) : undefined,
       inStock: data.inStock !== undefined ? Boolean(data.inStock) : undefined,
       variants: Array.isArray(data.variants) ? data.variants : undefined,
-      colors: Array.isArray(data.colors) ? data.colors : undefined,
-      sizes: Array.isArray(data.sizes) ? data.sizes : undefined,
+      colors: Array.isArray(data.colors) ? normalizeProductColors(data.colors) : undefined,
+      sizes: Array.isArray(data.sizes) ? normalizeProductSizes(data.sizes) : undefined,
       requireFullPayment: Boolean(data.requireFullPayment),
     };
   };
@@ -957,6 +960,8 @@ export const fetchRelatedCategoryProducts = async (
           reviewsCount: reviewsList.length || Number(data.reviewsCount) || 0,
           brand: data.brand || 'XEEROO',
           priority: (data.priority !== undefined && data.priority !== null && Number(data.priority) > 0) ? Number(data.priority) : undefined,
+          colors: Array.isArray(data.colors) ? normalizeProductColors(data.colors) : undefined,
+          sizes: Array.isArray(data.sizes) ? normalizeProductSizes(data.sizes) : undefined,
           requireFullPayment: Boolean(data.requireFullPayment),
         });
       }
@@ -1308,8 +1313,9 @@ export const syncAllDataToFirestore = async (
         reviewsCount: prod.reviewsCount || 0,
         brand: prod.brand || 'XEEROO',
         features: prod.features || [],
-        ...(Array.isArray(prod.colors) ? { colors: prod.colors } : {}),
-        ...(Array.isArray(prod.sizes) ? { sizes: prod.sizes } : {}),
+        requireFullPayment: Boolean(prod.requireFullPayment),
+        ...(Array.isArray(prod.colors) ? { colors: normalizeProductColors(prod.colors) } : {}),
+        ...(Array.isArray(prod.sizes) ? { sizes: normalizeProductSizes(prod.sizes) } : {}),
       }), { merge: true });
     }
 
@@ -1606,13 +1612,38 @@ export const subscribeToFirestoreTelegramConfig = (
 export const saveFirestoreFacebookConfig = async (config: FacebookConfig): Promise<boolean> => {
   try {
     const docRef = doc(db, 'settings', 'facebook');
+    const resolvedCycleMode: 'continuous' | 'cooldown' | 'unposted_only' =
+      config.autoPostCycleMode === 'cooldown' ||
+      config.autoPostCycleMode === 'unposted_only' ||
+      config.autoPostCycleMode === 'continuous'
+        ? config.autoPostCycleMode
+        : 'continuous';
+
     await setDoc(
       docRef,
-      {
+      removeUndefinedValues({
         pageId: config.pageId.trim(),
         accessToken: config.accessToken.trim(),
         enabled: Boolean(config.enabled),
         autoPostOnAdd: Boolean(config.autoPostOnAdd),
+        instantPostExplicitlySet: Boolean(config.instantPostExplicitlySet),
+        autoPostInStock: config.autoPostInStock !== undefined ? Boolean(config.autoPostInStock) : true,
+        autoPostIntervalMinutes:
+          typeof config.autoPostIntervalMinutes === 'number' && config.autoPostIntervalMinutes >= 5
+            ? config.autoPostIntervalMinutes
+            : 60,
+        autoPostCycleMode: resolvedCycleMode,
+        onlyUnpostedProducts: resolvedCycleMode === 'unposted_only',
+        repostCooldownDays:
+          resolvedCycleMode === 'cooldown'
+            ? typeof config.repostCooldownDays === 'number' && config.repostCooldownDays >= 1
+              ? config.repostCooldownDays
+              : 3
+            : 0,
+        ...(config.lastAutoRunAt !== undefined ? { lastAutoRunAt: config.lastAutoRunAt } : {}),
+        ...(config.autoPostLockUntil !== undefined ? { autoPostLockUntil: config.autoPostLockUntil } : {}),
+        ...(config.lastAutoPostedProductId !== undefined ? { lastAutoPostedProductId: config.lastAutoPostedProductId } : {}),
+        ...(config.lastAutoPostedProductTitle !== undefined ? { lastAutoPostedProductTitle: config.lastAutoPostedProductTitle } : {}),
         customPrefix: config.customPrefix || '🔥 NEW ARRIVAL AT XEEROO!',
         customHashtags: config.customHashtags || '#XEEROO #OnlineShopping #Bangladesh #EcommerceBD #Gadgets #Tech',
         includePrice: config.includePrice !== false,
@@ -1621,7 +1652,7 @@ export const saveFirestoreFacebookConfig = async (config: FacebookConfig): Promi
         pageLink: config.pageLink || `https://www.facebook.com/${config.pageId}`,
         websiteUrl: config.websiteUrl || 'https://ais-pre-jaojjujai65chcukwocmss-455970953521.asia-southeast1.run.app',
         updatedAt: new Date().toISOString(),
-      },
+      }),
       { merge: true }
     );
     return true;
@@ -1631,26 +1662,56 @@ export const saveFirestoreFacebookConfig = async (config: FacebookConfig): Promi
   }
 };
 
+const mapDocToFacebookConfig = (d: Record<string, any>): FacebookConfig => {
+  const resolvedCycleMode: 'continuous' | 'cooldown' | 'unposted_only' =
+    d.autoPostCycleMode === 'cooldown' ||
+    d.autoPostCycleMode === 'unposted_only' ||
+    d.autoPostCycleMode === 'continuous'
+      ? d.autoPostCycleMode
+      : 'continuous';
+
+  const instantExplicit = Boolean(d.instantPostExplicitlySet);
+
+  return {
+    pageId: d.pageId || DEFAULT_FACEBOOK_CONFIG.pageId,
+    accessToken: d.accessToken || DEFAULT_FACEBOOK_CONFIG.accessToken,
+    enabled: d.enabled !== undefined ? Boolean(d.enabled) : true,
+    instantPostExplicitlySet: instantExplicit,
+    autoPostOnAdd: instantExplicit ? Boolean(d.autoPostOnAdd) : false,
+    autoPostInStock: d.autoPostInStock !== undefined ? Boolean(d.autoPostInStock) : true,
+    autoPostIntervalMinutes:
+      typeof d.autoPostIntervalMinutes === 'number' && d.autoPostIntervalMinutes >= 5
+        ? d.autoPostIntervalMinutes
+        : 60,
+    autoPostCycleMode: resolvedCycleMode,
+    onlyUnpostedProducts: resolvedCycleMode === 'unposted_only',
+    repostCooldownDays:
+      resolvedCycleMode === 'cooldown'
+        ? typeof d.repostCooldownDays === 'number' && d.repostCooldownDays >= 1
+          ? d.repostCooldownDays
+          : 3
+        : 0,
+    lastAutoRunAt: d.lastAutoRunAt || undefined,
+    autoPostLockUntil: d.autoPostLockUntil || undefined,
+    lastAutoPostedProductId: d.lastAutoPostedProductId || undefined,
+    lastAutoPostedProductTitle: d.lastAutoPostedProductTitle || undefined,
+    customPrefix: d.customPrefix || DEFAULT_FACEBOOK_CONFIG.customPrefix,
+    customHashtags: d.customHashtags || DEFAULT_FACEBOOK_CONFIG.customHashtags,
+    includePrice: d.includePrice !== false,
+    includeLink: d.includeLink !== false,
+    pageName: d.pageName || 'X E E R O O',
+    pageLink: d.pageLink || `https://www.facebook.com/${d.pageId || DEFAULT_FACEBOOK_CONFIG.pageId}`,
+    websiteUrl: d.websiteUrl || DEFAULT_FACEBOOK_CONFIG.websiteUrl,
+    updatedAt: d.updatedAt,
+  };
+};
+
 export const fetchFirestoreFacebookConfig = async (): Promise<FacebookConfig | null> => {
   try {
     const docRef = doc(db, 'settings', 'facebook');
     const snap = await getDoc(docRef);
     if (snap.exists()) {
-      const d = snap.data();
-      return {
-        pageId: d.pageId || '103314657990315',
-        accessToken: d.accessToken || '',
-        enabled: d.enabled !== undefined ? Boolean(d.enabled) : true,
-        autoPostOnAdd: d.autoPostOnAdd !== undefined ? Boolean(d.autoPostOnAdd) : true,
-        customPrefix: d.customPrefix || '🔥 NEW ARRIVAL AT XEEROO!',
-        customHashtags: d.customHashtags || '#XEEROO #OnlineShopping #Bangladesh #EcommerceBD #Gadgets #Tech',
-        includePrice: d.includePrice !== false,
-        includeLink: d.includeLink !== false,
-        pageName: d.pageName || 'X E E R O O',
-        pageLink: d.pageLink || 'https://www.facebook.com/103314657990315',
-        websiteUrl: d.websiteUrl || 'https://ais-pre-jaojjujai65chcukwocmss-455970953521.asia-southeast1.run.app',
-        updatedAt: d.updatedAt,
-      };
+      return mapDocToFacebookConfig(snap.data());
     }
     return null;
   } catch (err) {
@@ -1668,21 +1729,7 @@ export const subscribeToFirestoreFacebookConfig = (
     docRef,
     (snap) => {
       if (snap.exists()) {
-        const d = snap.data();
-        onUpdate({
-          pageId: d.pageId || '103314657990315',
-          accessToken: d.accessToken || '',
-          enabled: d.enabled !== undefined ? Boolean(d.enabled) : true,
-          autoPostOnAdd: d.autoPostOnAdd !== undefined ? Boolean(d.autoPostOnAdd) : true,
-          customPrefix: d.customPrefix || '🔥 NEW ARRIVAL AT XEEROO!',
-          customHashtags: d.customHashtags || '#XEEROO #OnlineShopping #Bangladesh #EcommerceBD #Gadgets #Tech',
-          includePrice: d.includePrice !== false,
-          includeLink: d.includeLink !== false,
-          pageName: d.pageName || 'X E E R O O',
-          pageLink: d.pageLink || 'https://www.facebook.com/103314657990315',
-          websiteUrl: d.websiteUrl || 'https://ais-pre-jaojjujai65chcukwocmss-455970953521.asia-southeast1.run.app',
-          updatedAt: d.updatedAt,
-        });
+        onUpdate(mapDocToFacebookConfig(snap.data()));
       }
     },
     (err) => {
@@ -1690,6 +1737,117 @@ export const subscribeToFirestoreFacebookConfig = (
       onError?.(err);
     }
   );
+};
+
+/**
+ * Atomically claims the distributed auto-post execution slot via Firestore Transaction
+ * so concurrent visitors/tabs/server workers never double-post the same product.
+ */
+export const claimFacebookAutoPostSlot = async (
+  overrideIgnoreInterval: boolean = false
+): Promise<{ acquired: boolean; config?: FacebookConfig }> => {
+  try {
+    const docRef = doc(db, 'settings', 'facebook');
+    const nowMs = Date.now();
+    const lockUntilIso = new Date(nowMs + 2 * 60 * 1000).toISOString();
+
+    const result = await runTransaction(db, async (tx) => {
+      const snap = await tx.get(docRef);
+      const rawData = snap.exists() ? snap.data() : {};
+      const cfg = mapDocToFacebookConfig(rawData);
+
+      if (!cfg.enabled || !cfg.pageId || !cfg.accessToken) {
+        return { acquired: false };
+      }
+
+      if (!overrideIgnoreInterval && cfg.autoPostInStock === false) {
+        return { acquired: false };
+      }
+
+      const lockUntilMs = cfg.autoPostLockUntil ? new Date(cfg.autoPostLockUntil).getTime() : 0;
+      if (lockUntilMs > nowMs) {
+        return { acquired: false };
+      }
+
+      if (!overrideIgnoreInterval) {
+        const intervalMin =
+          typeof cfg.autoPostIntervalMinutes === 'number' && cfg.autoPostIntervalMinutes >= 5
+            ? cfg.autoPostIntervalMinutes
+            : 60;
+        const lastRunMs = cfg.lastAutoRunAt ? new Date(cfg.lastAutoRunAt).getTime() : 0;
+        if (lastRunMs > 0 && nowMs - lastRunMs < intervalMin * 60 * 1000) {
+          return { acquired: false };
+        }
+      }
+
+      tx.set(
+        docRef,
+        {
+          ...removeUndefinedValues(cfg),
+          autoPostLockUntil: lockUntilIso,
+          updatedAt: new Date(nowMs).toISOString(),
+        },
+        { merge: true }
+      );
+
+      return { acquired: true, config: { ...cfg, autoPostLockUntil: lockUntilIso } };
+    });
+
+    return result;
+  } catch (err) {
+    console.warn('claimFacebookAutoPostSlot notice:', err);
+    return { acquired: false };
+  }
+};
+
+/**
+ * Persists Facebook post metadata to the product and updates the auto-post schedule timestamp.
+ */
+export const completeFacebookAutoPostSlot = async (
+  productId: string,
+  productTitle: string,
+  success: boolean,
+  postResult?: { postId?: string; postUrl?: string }
+): Promise<void> => {
+  const nowIso = new Date().toISOString();
+  try {
+    if (success && postResult?.postId) {
+      await setDoc(
+        doc(db, 'products', productId),
+        {
+          facebookPostId: postResult.postId,
+          ...(postResult.postUrl ? { facebookPostUrl: postResult.postUrl } : {}),
+          facebookPostedAt: nowIso,
+        },
+        { merge: true }
+      );
+
+      await setDoc(
+        doc(db, 'settings', 'facebook'),
+        {
+          lastAutoRunAt: nowIso,
+          autoPostLockUntil: '',
+          lastAutoPostedProductId: productId,
+          lastAutoPostedProductTitle: productTitle,
+          updatedAt: nowIso,
+        },
+        { merge: true }
+      );
+    } else {
+      // Back off for 5 minutes on API failure so visitors do not retry repeatedly
+      const backoffIso = new Date(Date.now() + 5 * 60 * 1000).toISOString();
+      await setDoc(
+        doc(db, 'settings', 'facebook'),
+        {
+          autoPostLockUntil: backoffIso,
+          updatedAt: nowIso,
+        },
+        { merge: true }
+      );
+    }
+  } catch (err) {
+    console.warn('completeFacebookAutoPostSlot notice:', err);
+  }
 };
 
 // ==========================================

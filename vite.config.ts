@@ -1197,6 +1197,419 @@ function productImporterPlugin(): Plugin {
           res.end(JSON.stringify({ success: false, error: error.message || 'Facebook publish failed.' }));
         }
       });
+
+      // 9. Background In-Stock Product Auto-Poster (Runs automatically without admin action)
+      const startBackgroundFacebookAutoPoster = () => {
+        const FALLBACK_PAGE_ID =
+          process.env.FACEBOOK_PAGE_ID || process.env.VITE_FACEBOOK_PAGE_ID || '103314657990315';
+        const FALLBACK_TOKEN =
+          process.env.FACEBOOK_PAGE_ACCESS_TOKEN ||
+          process.env.VITE_FACEBOOK_PAGE_ACCESS_TOKEN ||
+          'EAAUOWYLTVWEBS2A5cuOyKLvmzjVHuTU39ESakSrQImqX8vHxx9KmBTmrXbAZAPZChMBUGgIZCbfIZAQRfS7fbUCW3Px6ZBAsvOVECkfImh70Iw407IUBRdUpbyxFrpOLfugWDhBMw8aFd87bDYtAdbLcKK1hOXlftBEZAfeZCIoIZCwhb0LfpBnoGnqdm0xz10PTqSIZD';
+        const DEFAULT_WEBSITE_URL =
+          process.env.APP_URL ||
+          'https://ais-pre-jaojjujai65chcukwocmss-455970953521.asia-southeast1.run.app';
+
+        let isWorkerBusy = false;
+        let nextCheckEarliestMs = 0;
+
+        const runWorkerCycle = async () => {
+          if (isWorkerBusy) return;
+          const nowMs = Date.now();
+          if (nowMs < nextCheckEarliestMs) return;
+
+          isWorkerBusy = true;
+          try {
+            const fs = await import('node:fs');
+            const cfgPath = path.resolve('firebase-applet-config.json');
+            if (!fs.existsSync(cfgPath)) return;
+
+            const fbAppletCfg = JSON.parse(fs.readFileSync(cfgPath, 'utf-8'));
+            const { initializeApp, getApps } = await import('firebase/app');
+            const {
+              getFirestore,
+              doc,
+              setDoc,
+              collection,
+              getDocs,
+              runTransaction,
+            } = await import('firebase/firestore');
+
+            const workerAppName = 'xeeroo-fb-autopost-worker';
+            const existingApp = getApps().find((a) => a.name === workerAppName);
+            const workerApp =
+              existingApp ||
+              initializeApp(
+                {
+                  apiKey: fbAppletCfg.apiKey,
+                  authDomain: fbAppletCfg.authDomain,
+                  projectId: fbAppletCfg.projectId,
+                  storageBucket: fbAppletCfg.storageBucket,
+                  messagingSenderId: fbAppletCfg.messagingSenderId,
+                  appId: fbAppletCfg.appId,
+                },
+                workerAppName
+              );
+
+            const workerDb = getFirestore(workerApp, fbAppletCfg.firestoreDatabaseId);
+            const fbSettingsRef = doc(workerDb, 'settings', 'facebook');
+
+            // Atomically verify cooldown & claim short lock
+            const claim = await runTransaction(workerDb, async (tx) => {
+              const snap = await tx.get(fbSettingsRef);
+              const d = snap.exists() ? (snap.data() as Record<string, any>) : {};
+
+              const enabled = d.enabled !== undefined ? Boolean(d.enabled) : true;
+              const autoPostInStock =
+                d.autoPostInStock !== undefined ? Boolean(d.autoPostInStock) : true;
+              const pageId = String(d.pageId || FALLBACK_PAGE_ID).trim();
+              const accessToken = String(d.accessToken || FALLBACK_TOKEN).trim();
+
+              if (!enabled || !autoPostInStock || !pageId || !accessToken) {
+                return { acquired: false, nextDelayMs: 5 * 60 * 1000 };
+              }
+
+              const intervalMin =
+                typeof d.autoPostIntervalMinutes === 'number' && d.autoPostIntervalMinutes >= 5
+                  ? d.autoPostIntervalMinutes
+                  : 60;
+              const lockUntilMs = d.autoPostLockUntil ? new Date(d.autoPostLockUntil).getTime() : 0;
+              if (lockUntilMs > nowMs) {
+                return {
+                  acquired: false,
+                  nextDelayMs: Math.min(5 * 60 * 1000, Math.max(60 * 1000, lockUntilMs - nowMs)),
+                };
+              }
+
+              const lastRunMs = d.lastAutoRunAt ? new Date(d.lastAutoRunAt).getTime() : 0;
+              const intervalMs = intervalMin * 60 * 1000;
+              if (lastRunMs > 0 && nowMs - lastRunMs < intervalMs) {
+                return {
+                  acquired: false,
+                  nextDelayMs: Math.min(5 * 60 * 1000, intervalMs - (nowMs - lastRunMs)),
+                };
+              }
+
+              const lockUntilIso = new Date(nowMs + 2 * 60 * 1000).toISOString();
+              const resolvedCycleMode: 'continuous' | 'cooldown' | 'unposted_only' =
+                d.autoPostCycleMode === 'cooldown' ||
+                d.autoPostCycleMode === 'unposted_only' ||
+                d.autoPostCycleMode === 'continuous'
+                  ? d.autoPostCycleMode
+                  : 'continuous';
+              const resolvedCooldownDays =
+                resolvedCycleMode === 'cooldown'
+                  ? typeof d.repostCooldownDays === 'number' && d.repostCooldownDays >= 1
+                    ? d.repostCooldownDays
+                    : 3
+                  : 0;
+
+              tx.set(
+                fbSettingsRef,
+                {
+                  pageId,
+                  accessToken,
+                  enabled,
+                  autoPostInStock,
+                  autoPostIntervalMinutes: intervalMin,
+                  autoPostCycleMode: resolvedCycleMode,
+                  onlyUnpostedProducts: resolvedCycleMode === 'unposted_only',
+                  repostCooldownDays: resolvedCooldownDays,
+                  autoPostLockUntil: lockUntilIso,
+                  updatedAt: new Date(nowMs).toISOString(),
+                },
+                { merge: true }
+              );
+
+              return {
+                acquired: true,
+                config: {
+                  pageId,
+                  accessToken,
+                  cycleMode: resolvedCycleMode,
+                  onlyUnpostedProducts: resolvedCycleMode === 'unposted_only',
+                  repostCooldownDays: resolvedCooldownDays,
+                  lastAutoPostedProductId: d.lastAutoPostedProductId || '',
+                  customPrefix: d.customPrefix || '🔥 NEW ARRIVAL AT XEEROO!',
+                  customHashtags:
+                    d.customHashtags ||
+                    '#XEEROO #OnlineShopping #Bangladesh #EcommerceBD #Gadgets #Tech',
+                  includePrice: d.includePrice !== false,
+                  includeLink: d.includeLink !== false,
+                  websiteUrl: d.websiteUrl || DEFAULT_WEBSITE_URL,
+                  intervalMin,
+                },
+              };
+            });
+
+            if (!claim.acquired || !claim.config) {
+              nextCheckEarliestMs = Date.now() + (claim.nextDelayMs || 3 * 60 * 1000);
+              return;
+            }
+
+            const cfg = claim.config;
+
+            // Fetch products once to pick next eligible in-stock product in strict round-robin cycle
+            const prodSnap = await getDocs(collection(workerDb, 'products'));
+            const candidates: Array<Record<string, any>> = [];
+
+            prodSnap.forEach((pDoc) => {
+              const p = pDoc.data() as Record<string, any>;
+              const pid = p.id || pDoc.id;
+              if (!p || p.isPublished === false || !p.title) return;
+
+              const hasTopStock = Number(p.stockQuantity) > 0;
+              const hasColorStock =
+                Array.isArray(p.colors) &&
+                p.colors.some((c: any) => typeof c !== 'string' && Number(c?.stockQuantity) > 0);
+              const hasSizeStock =
+                Array.isArray(p.sizes) &&
+                p.sizes.some((s: any) => typeof s !== 'string' && Number(s?.stockQuantity) > 0);
+              if (!hasTopStock && !hasColorStock && !hasSizeStock) return;
+
+              const hasBeenPosted = Boolean(p.facebookPostId || p.facebookPostedAt);
+              if (hasBeenPosted && cfg.cycleMode === 'unposted_only') return;
+
+              if (hasBeenPosted && cfg.cycleMode === 'cooldown') {
+                const lastPostedMs = p.facebookPostedAt
+                  ? new Date(p.facebookPostedAt).getTime()
+                  : 0;
+                if (
+                  lastPostedMs > 0 &&
+                  nowMs - lastPostedMs < cfg.repostCooldownDays * 24 * 60 * 60 * 1000
+                ) {
+                  return;
+                }
+              }
+
+              candidates.push({ ...p, id: pid, docId: pDoc.id });
+            });
+
+            if (candidates.length === 0) {
+              // No in-stock product queued right now; release lock cleanly & pause 5 mins
+              await setDoc(
+                fbSettingsRef,
+                { autoPostLockUntil: '', updatedAt: new Date().toISOString() },
+                { merge: true }
+              );
+              nextCheckEarliestMs = Date.now() + 5 * 60 * 1000;
+              return;
+            }
+
+            candidates.sort((a, b) => {
+              const aPosted = Boolean(a.facebookPostId || a.facebookPostedAt);
+              const bPosted = Boolean(b.facebookPostId || b.facebookPostedAt);
+              if (aPosted !== bPosted) return aPosted ? 1 : -1;
+
+              if (!aPosted && !bPosted) {
+                const aPrio =
+                  a.priority !== undefined && a.priority !== null && Number(a.priority) > 0
+                    ? Number(a.priority)
+                    : Number.MAX_SAFE_INTEGER;
+                const bPrio =
+                  b.priority !== undefined && b.priority !== null && Number(b.priority) > 0
+                    ? Number(b.priority)
+                    : Number.MAX_SAFE_INTEGER;
+                if (aPrio !== bPrio) return aPrio - bPrio;
+                return new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime();
+              }
+
+              if (candidates.length > 1 && cfg.lastAutoPostedProductId) {
+                if (
+                  a.id === cfg.lastAutoPostedProductId &&
+                  b.id !== cfg.lastAutoPostedProductId
+                ) {
+                  return 1;
+                }
+                if (
+                  b.id === cfg.lastAutoPostedProductId &&
+                  a.id !== cfg.lastAutoPostedProductId
+                ) {
+                  return -1;
+                }
+              }
+
+              const aTime = new Date(a.facebookPostedAt || 0).getTime();
+              const bTime = new Date(b.facebookPostedAt || 0).getTime();
+              if (aTime !== bTime) return aTime - bTime;
+
+              const aPrio =
+                a.priority !== undefined && a.priority !== null && Number(a.priority) > 0
+                  ? Number(a.priority)
+                  : Number.MAX_SAFE_INTEGER;
+              const bPrio =
+                b.priority !== undefined && b.priority !== null && Number(b.priority) > 0
+                  ? Number(b.priority)
+                  : Number.MAX_SAFE_INTEGER;
+              return aPrio - bPrio;
+            });
+
+            const target = candidates[0];
+            const cleanBase = String(cfg.websiteUrl || DEFAULT_WEBSITE_URL)
+              .trim()
+              .replace('ais-dev-', 'ais-pre-')
+              .replace(/\/+$/, '');
+            const code = String(target.shortCode || target.id || target.slug || '').trim();
+            const productUrl = `${cleanBase}/#/p/${encodeURIComponent(code)}`;
+
+            const captionLines: string[] = [];
+            if (cfg.customPrefix) {
+              captionLines.push(cfg.customPrefix, '━━━━━━━━━━━━━━━━━━━━');
+            }
+            captionLines.push(`📦 ${target.title}`);
+            if (cfg.includePrice) {
+              const priceVal = Math.round(Number(target.currentPrice ?? target.price) || 0);
+              captionLines.push(`💰 Price: ৳${priceVal.toLocaleString('en-US')}`);
+            }
+            if (Array.isArray(target.features) && target.features.length > 0) {
+              captionLines.push('', '✨ Key Features:');
+              target.features.slice(0, 6).forEach((f: string) => {
+                const t = String(f || '').replace(/^[•\-\*]\s*/, '').trim();
+                if (t) captionLines.push(` • ${t}`);
+              });
+            }
+            captionLines.push('', '━━━━━━━━━━━━━━━━━━━━');
+            if (cfg.includeLink) {
+              captionLines.push('🛒 সরাসরি ওয়েবসাইট থেকে অর্ডার করুন:', `👉 ${productUrl}`, '');
+            }
+            captionLines.push(
+              target.requireFullPayment
+                ? '💳 প্রিপেইড অর্ডার: ওয়েবসাইট থেকে অগ্রিম ফুল পেমেন্ট করে অর্ডার কনফার্ম করতে হবে।'
+                : '🚚 সারা বাংলাদেশে ক্যাশ অন ডেলিভারি (Cash on Delivery) সুবিধা!',
+              '📞 Hotline / WhatsApp: +8801570243005',
+              '━━━━━━━━━━━━━━━━━━━━'
+            );
+            if (cfg.customHashtags) captionLines.push(cfg.customHashtags);
+            const caption = captionLines.join('\n');
+
+            // Resolve Page Access Token
+            let effectiveToken = cfg.accessToken;
+            try {
+              const tokRes = await fetch(
+                `https://graph.facebook.com/v19.0/${encodeURIComponent(cfg.pageId)}?fields=access_token&access_token=${encodeURIComponent(cfg.accessToken)}`
+              );
+              const tokData = await tokRes.json();
+              if (tokData?.access_token) effectiveToken = tokData.access_token;
+            } catch {
+              // ignore
+            }
+
+            let targetImageUrl =
+              Array.isArray(target.images) && target.images[0] ? String(target.images[0]) : '';
+            if (targetImageUrl.startsWith('/')) {
+              targetImageUrl = `${cleanBase}${targetImageUrl}`;
+            }
+            const isPublicImg =
+              targetImageUrl.startsWith('http') &&
+              !targetImageUrl.includes('localhost') &&
+              !targetImageUrl.includes('127.0.0.1');
+
+            let postId = '';
+            let postUrl = '';
+
+            if (isPublicImg) {
+              try {
+                const pParams = new URLSearchParams();
+                pParams.append('url', targetImageUrl);
+                pParams.append('caption', caption);
+                pParams.append('access_token', effectiveToken);
+                const pRes = await fetch(
+                  `https://graph.facebook.com/v19.0/${encodeURIComponent(cfg.pageId)}/photos`,
+                  {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+                    body: pParams.toString(),
+                  }
+                );
+                const pData = await pRes.json();
+                if (pData.id || pData.post_id) {
+                  postId = pData.post_id || pData.id;
+                  postUrl = `https://www.facebook.com/${postId}`;
+                }
+              } catch {
+                // fallback to feed
+              }
+            }
+
+            if (!postId) {
+              const fParams = new URLSearchParams();
+              fParams.append('message', caption);
+              if (productUrl.startsWith('http')) fParams.append('link', productUrl);
+              fParams.append('access_token', effectiveToken);
+              const fRes = await fetch(
+                `https://graph.facebook.com/v19.0/${encodeURIComponent(cfg.pageId)}/feed`,
+                {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+                  body: fParams.toString(),
+                }
+              );
+              const fData = await fRes.json();
+              if (fData.id) {
+                postId = fData.id;
+                postUrl = `https://www.facebook.com/${postId}`;
+              }
+            }
+
+            const completedAt = new Date().toISOString();
+            if (postId) {
+              await setDoc(
+                doc(workerDb, 'products', target.docId),
+                {
+                  facebookPostId: postId,
+                  facebookPostUrl: postUrl,
+                  facebookPostedAt: completedAt,
+                },
+                { merge: true }
+              );
+              await setDoc(
+                fbSettingsRef,
+                {
+                  lastAutoRunAt: completedAt,
+                  autoPostLockUntil: '',
+                  lastAutoPostedProductId: target.id,
+                  lastAutoPostedProductTitle: target.title,
+                  updatedAt: completedAt,
+                },
+                { merge: true }
+              );
+              console.log(
+                `[FB Auto-Poster Worker] Auto-posted in-stock product "${target.title}" -> ${postUrl}`
+              );
+              nextCheckEarliestMs = Date.now() + Math.min(5 * 60 * 1000, cfg.intervalMin * 60 * 1000);
+            } else {
+              await setDoc(
+                fbSettingsRef,
+                {
+                  autoPostLockUntil: new Date(Date.now() + 5 * 60 * 1000).toISOString(),
+                  updatedAt: completedAt,
+                },
+                { merge: true }
+              );
+              nextCheckEarliestMs = Date.now() + 5 * 60 * 1000;
+            }
+          } catch (workerErr) {
+            console.warn('[FB Auto-Poster Worker] Notice:', workerErr);
+            nextCheckEarliestMs = Date.now() + 5 * 60 * 1000;
+          } finally {
+            isWorkerBusy = false;
+          }
+        };
+
+        const bootTimeout = setTimeout(() => {
+          runWorkerCycle().catch(() => {});
+        }, 15 * 1000);
+        const loopInterval = setInterval(() => {
+          runWorkerCycle().catch(() => {});
+        }, 2 * 60 * 1000);
+
+        server.httpServer?.once('close', () => {
+          clearTimeout(bootTimeout);
+          clearInterval(loopInterval);
+        });
+      };
+
+      startBackgroundFacebookAutoPoster();
     },
   };
 }

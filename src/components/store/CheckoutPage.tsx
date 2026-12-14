@@ -6,6 +6,7 @@
 import React, { useState, useMemo, useEffect, useRef } from 'react';
 import { useStore } from '../../context/StoreContext';
 import { formatBDT } from '../../utils/currency';
+import { getCartItemUnitPrice, getCartItemImage } from '../../utils/productVariants';
 import { Order, ShippingAddress } from '../../types';
 import { isValidBDPhone, getShippingZoneInfo } from '../../utils/shipping';
 import { BANGLADESH_DISTRICTS } from '../../data/bangladeshDistricts';
@@ -336,12 +337,14 @@ export const CheckoutPage: React.FC = () => {
 
     const cartItemsText = cart
       .map((item, idx) => {
+        const liveProd = products.find(p => p.id === item.product.id) || item.product;
+        const unitPrice = getCartItemUnitPrice({ ...item, product: liveProd });
         const variantParts = [
           item.selectedColor ? `Color: ${item.selectedColor}` : null,
           item.selectedSize ? `Size: ${item.selectedSize}` : null,
         ].filter(Boolean);
         const variantSuffix = variantParts.length > 0 ? ` [${variantParts.join(' | ')}]` : '';
-        return `${idx + 1}. ${item.product.title}${variantSuffix} x ${item.quantity} = ${formatBDT(item.product.price * item.quantity)}`;
+        return `${idx + 1}. ${item.product.title}${variantSuffix} x ${item.quantity} = ${formatBDT(unitPrice * item.quantity)}`;
       })
       .join('\n');
 
@@ -597,7 +600,7 @@ Please confirm and dispatch my order. Thank you!`;
   }
 
   return (
-    <div className="max-w-7xl mx-auto py-4 sm:py-8 px-4 sm:px-6 lg:px-8">
+    <div className="w-full py-4 sm:py-6">
       {/* 1. TOP PROMINENT ADVANCE PAYMENT DISCOUNT BANNER */}
       <div className="bg-gradient-to-r from-emerald-600 via-teal-600 to-emerald-700 text-white rounded-2xl p-4 sm:p-5 shadow-lg relative overflow-hidden mb-6 border border-emerald-500/30">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
@@ -1457,10 +1460,14 @@ Please confirm and dispatch my order. Thank you!`;
 
             {/* Cart Items List */}
             <div className="space-y-3 max-h-72 overflow-y-auto pr-1 divide-y divide-gray-100">
-              {cart.map((item, idx) => (
+              {cart.map((item, idx) => {
+                const liveProd = products.find(p => p.id === item.product.id) || item.product;
+                const unitPrice = getCartItemUnitPrice({ ...item, product: liveProd });
+                const itemImg = getCartItemImage(item, liveProd);
+                return (
                 <div key={`${item.product.id}-${item.selectedColor || ''}-${item.selectedSize || ''}-${idx}`} className="pt-3 first:pt-0 flex items-center gap-3">
                   <img
-                    src={item.product.images[0] || ''}
+                    src={itemImg}
                     alt={item.product.title}
                     className="w-12 h-12 rounded-lg object-cover bg-gray-100 border border-gray-200 shrink-0"
                   />
@@ -1493,14 +1500,15 @@ Please confirm and dispatch my order. Thank you!`;
                       </div>
                     )}
                     <p className="text-[11px] text-gray-500 mt-0.5">
-                      Qty: {item.quantity} × {formatBDT(item.product.price)}
+                      Qty: {item.quantity} × {formatBDT(unitPrice)}
                     </p>
                   </div>
                   <span className="font-mono text-xs font-bold text-gray-900 shrink-0">
-                    {formatBDT(item.product.price * item.quantity)}
+                    {formatBDT(unitPrice * item.quantity)}
                   </span>
                 </div>
-              ))}
+                );
+              })}
             </div>
 
             {/* Cost Breakdown */}

@@ -582,8 +582,8 @@ export const ProductManagementTab: React.FC = () => {
           >
             <Share2 className="w-3.5 h-3.5 text-blue-600" />
             <span>Auto FB Post</span>
-            {facebookConfig?.enabled && facebookConfig?.autoPostOnAdd && (
-              <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" title="Auto-Post Enabled"></span>
+            {facebookConfig?.enabled && (facebookConfig?.autoPostInStock !== false || facebookConfig?.autoPostOnAdd) && (
+              <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" title="Cycle Auto-Post Enabled"></span>
             )}
           </button>
 

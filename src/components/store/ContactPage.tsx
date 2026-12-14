@@ -62,7 +62,7 @@ export const ContactPage: React.FC = () => {
   };
 
   return (
-    <div className="max-w-5xl mx-auto space-y-8 animate-in fade-in duration-300 pb-16">
+    <div className="w-full space-y-8 animate-in fade-in duration-300 pb-16">
       {/* Navigation Breadcrumb & Back */}
       <div className="flex items-center justify-between">
         <button

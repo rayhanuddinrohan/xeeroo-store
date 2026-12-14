@@ -11,6 +11,7 @@ import {
   verifyFacebookPage,
   formatProductCaption,
   DEFAULT_FACEBOOK_CONFIG,
+  computeFacebookAutoPostQueueStats,
 } from '../../utils/facebook';
 import { getProductShortUrl, resolveCanonicalStoreDomain } from '../../utils/productUrl';
 import {
@@ -34,6 +35,8 @@ import {
   Image as ImageIcon,
   Check,
   Copy,
+  Clock,
+  Zap,
 } from 'lucide-react';
 
 export const FacebookIntegrationTab: React.FC = () => {
@@ -42,6 +45,7 @@ export const FacebookIntegrationTab: React.FC = () => {
     facebookConfig,
     updateFacebookConfig,
     postProductToFacebook,
+    runNextInStockFacebookAutoPost,
     migrateProductsToAlphanumericIds,
     addToast,
   } = useStore();
@@ -75,9 +79,15 @@ export const FacebookIntegrationTab: React.FC = () => {
   } | null>(null);
 
   const [postingProductId, setPostingProductId] = useState<string | null>(null);
+  const [isRunningAutoPostNow, setIsRunningAutoPostNow] = useState(false);
   const [showGuide, setShowGuide] = useState(false);
   const [selectedProductId, setSelectedProductId] = useState<string>('');
   const [manualUrlOverride, setManualUrlOverride] = useState<string | null>(null);
+
+  const queueStats = useMemo(
+    () => computeFacebookAutoPostQueueStats(products, config),
+    [products, config]
+  );
 
   useEffect(() => {
     if (facebookConfig) {
@@ -261,7 +271,7 @@ export const FacebookIntegrationTab: React.FC = () => {
               <span>Facebook Page Auto-Post</span>
             </h1>
             <p className="text-xs sm:text-sm text-blue-100 max-w-2xl leading-relaxed">
-              ওয়েবসাইটে নতুন কোনো প্রোডাক্ট যোগ করার সাথে সাথে স্বয়ংক্রিয়ভাবে আপনার অফিসিয়াল ফেসবুক পেজে ফটো, আকর্ষণীয় ক্যাপশন, মূল্য এবং অর্ডার লিংক সহ পোস্ট করুন।
+              ওয়েবসাইটে নতুন প্রোডাক্ট যোগ করার সাথে সাথে পোস্ট না হয়ে, স্টকে থাকা সব প্রোডাক্ট ওয়েবসাইটের অটোমেটিক সাইকেল অনুযায়ী নির্ধারিত সময় পর পর আপনার ফেসবুক পেজে ফটো, দাম ও অর্ডার লিংক সহ পোস্ট হবে।
             </p>
           </div>
 
@@ -351,23 +361,34 @@ export const FacebookIntegrationTab: React.FC = () => {
           <div className="flex items-center gap-3 bg-blue-50/70 border border-blue-100 p-3 rounded-xl">
             <div className="text-right sm:block">
               <span className="block text-[10px] uppercase font-bold tracking-wider text-blue-900">
-                Auto-Post Status
+                Auto-Post In-Stock
               </span>
               <span className="text-xs font-black text-blue-700">
-                {config.enabled && config.autoPostOnAdd ? '🟢 সম্পূর্ণ সক্রিয় (Auto-On)' : '⚪ অফ করা'}
+                {config.enabled && config.autoPostInStock !== false
+                  ? '🟢 ওয়েবসাইট অটো-পোস্ট চালু'
+                  : '⚪ অফ করা'}
               </span>
             </div>
 
             <label className="relative inline-flex items-center cursor-pointer">
               <input
                 type="checkbox"
-                checked={config.enabled && config.autoPostOnAdd}
+                checked={config.enabled && config.autoPostInStock !== false}
                 onChange={async (e) => {
                   const val = e.target.checked;
-                  const newCfg = { ...config, enabled: val, autoPostOnAdd: val };
+                  const newCfg = {
+                    ...config,
+                    enabled: val || config.autoPostOnAdd,
+                    autoPostInStock: val,
+                  };
                   setConfig(newCfg);
                   await updateFacebookConfig(newCfg);
-                  addToast(val ? 'ফেসবুক অটো-পোস্ট চালু করা হয়েছে!' : 'ফেসবুক অটো-পোস্ট বন্ধ করা হয়েছে!', 'info');
+                  addToast(
+                    val
+                      ? 'স্টকে থাকা প্রোডাক্ট অটো-পোস্ট চালু করা হয়েছে!'
+                      : 'স্টক অটো-পোস্ট বন্ধ করা হয়েছে।',
+                    'info'
+                  );
                 }}
                 className="sr-only peer"
               />
@@ -375,6 +396,73 @@ export const FacebookIntegrationTab: React.FC = () => {
             </label>
           </div>
         </div>
+
+        {/* Automated In-Stock Queue Summary */}
+        <div className="mt-4 pt-4 border-t border-gray-100 flex flex-col md:flex-row md:items-center justify-between gap-4">
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 flex-1">
+            <div className="p-2.5 rounded-xl bg-gray-50 border border-gray-100">
+              <span className="block text-[10px] font-bold text-gray-500 uppercase">In-Stock Products</span>
+              <span className="text-sm font-black text-gray-900">{queueStats.totalInStock} টি</span>
+            </div>
+            <div className="p-2.5 rounded-xl bg-emerald-50/70 border border-emerald-100">
+              <span className="block text-[10px] font-bold text-emerald-700 uppercase">Already Posted</span>
+              <span className="text-sm font-black text-emerald-900">{queueStats.postedInStock} টি</span>
+            </div>
+            <div className="p-2.5 rounded-xl bg-blue-50/70 border border-blue-100">
+              <span className="block text-[10px] font-bold text-blue-700 uppercase">Active Cycle Queue</span>
+              <span className="text-sm font-black text-blue-900">
+                {queueStats.isContinuousCycle
+                  ? `${queueStats.eligibleQueue} টি (Continuous)`
+                  : `${queueStats.eligibleQueue} টি বাকি`}
+              </span>
+            </div>
+            <div className="p-2.5 rounded-xl bg-indigo-50/70 border border-indigo-100">
+              <span className="block text-[10px] font-bold text-indigo-700 uppercase">Posting Interval</span>
+              <span className="text-sm font-black text-indigo-900">
+                {config.autoPostIntervalMinutes && config.autoPostIntervalMinutes >= 60
+                  ? `${Math.round(config.autoPostIntervalMinutes / 60)} ঘণ্টা পরপর`
+                  : `${config.autoPostIntervalMinutes || 60} মিনিট পরপর`}
+              </span>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            disabled={isRunningAutoPostNow || queueStats.eligibleQueue === 0}
+            onClick={async () => {
+              setIsRunningAutoPostNow(true);
+              try {
+                await runNextInStockFacebookAutoPost(true);
+              } finally {
+                setIsRunningAutoPostNow(false);
+              }
+            }}
+            className="px-4 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold shadow-xs transition-all flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50 shrink-0"
+          >
+            {isRunningAutoPostNow ? (
+              <>
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                <span>পোস্ট হচ্ছে...</span>
+              </>
+            ) : (
+              <>
+                <Zap className="w-3.5 h-3.5 text-amber-300" />
+                <span>Next Queued Item পোস্ট করুন</span>
+              </>
+            )}
+          </button>
+        </div>
+
+        {config.lastAutoPostedProductTitle && config.lastAutoRunAt && (
+          <div className="mt-3 text-[11px] text-gray-600 flex flex-wrap items-center gap-2">
+            <Clock className="w-3.5 h-3.5 text-blue-600" />
+            <span>
+              সর্বশেষ অটো-পোস্ট: <strong className="text-gray-900">{config.lastAutoPostedProductTitle}</strong>
+            </span>
+            <span className="text-gray-400">•</span>
+            <span>{new Date(config.lastAutoRunAt).toLocaleString()}</span>
+          </div>
+        )}
 
         {/* Verification feedback alert */}
         {verifyStatus.message && (
@@ -590,17 +678,122 @@ export const FacebookIntegrationTab: React.FC = () => {
               </div>
             </div>
 
+            {/* Automated In-Stock Schedule Settings */}
+            <div className="p-4 bg-indigo-50/70 border border-indigo-200 rounded-2xl space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Clock className="w-4 h-4 text-indigo-600" />
+                  <span className="text-xs font-black text-indigo-950">
+                    স্টক প্রোডাক্ট অটো-পোস্ট শিডিউল (Zero Admin Action)
+                  </span>
+                </div>
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={config.autoPostInStock !== false}
+                    onChange={(e) =>
+                      setConfig({
+                        ...config,
+                        enabled: e.target.checked ? true : config.enabled,
+                        autoPostInStock: e.target.checked,
+                      })
+                    }
+                    className="w-4 h-4 text-indigo-600 rounded border-gray-300 focus:ring-indigo-500 cursor-pointer"
+                  />
+                  <span className="text-[11px] font-bold text-indigo-900">চালু রাখুন</span>
+                </label>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[11px] font-bold text-indigo-900 mb-1">
+                    কত সময় পর পর পোস্ট হবে (Interval)
+                  </label>
+                  <select
+                    value={config.autoPostIntervalMinutes || 60}
+                    onChange={(e) =>
+                      setConfig({ ...config, autoPostIntervalMinutes: Number(e.target.value) })
+                    }
+                    className="w-full px-3 py-2 text-xs bg-white border border-indigo-200 rounded-xl focus:ring-2 focus:ring-indigo-500 focus:outline-none font-bold text-gray-900"
+                  >
+                    <option value={15}>প্রতি ১৫ মিনিট পর পর</option>
+                    <option value={30}>প্রতি ৩০ মিনিট পর পর</option>
+                    <option value={60}>প্রতি ১ ঘণ্টা পর পর (Recommended)</option>
+                    <option value={180}>প্রতি ৩ ঘণ্টা পর পর</option>
+                    <option value={360}>প্রতি ৬ ঘণ্টা পর পর</option>
+                    <option value={720}>প্রতি ১২ ঘণ্টা পর পর</option>
+                    <option value={1440}>প্রতি ২৪ ঘণ্টা পর পর</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-bold text-indigo-900 mb-1">
+                    পোস্টিং নিয়ম (Cycle Mode)
+                  </label>
+                  <select
+                    value={config.autoPostCycleMode || 'continuous'}
+                    onChange={(e) => {
+                      const nextMode = e.target.value as 'continuous' | 'cooldown' | 'unposted_only';
+                      setConfig({
+                        ...config,
+                        autoPostCycleMode: nextMode,
+                        onlyUnpostedProducts: nextMode === 'unposted_only',
+                        repostCooldownDays:
+                          nextMode === 'cooldown' ? config.repostCooldownDays || 3 : 0,
+                      });
+                    }}
+                    className="w-full px-3 py-2 text-xs bg-white border border-indigo-200 rounded-xl focus:ring-2 focus:ring-indigo-500 focus:outline-none font-bold text-gray-900"
+                  >
+                    <option value="continuous">নন-স্টপ সাইকেল (সব শেষ হলে আবার নতুন করে পোস্ট)</option>
+                    <option value="cooldown">নির্দিষ্ট দিন বিরতি দিয়ে রিপোস্ট (Cooldown)</option>
+                    <option value="unposted_only">শুধুমাত্র একবার করে পোস্ট (অ্যাড অনলি)</option>
+                  </select>
+                </div>
+              </div>
+
+              {config.autoPostCycleMode === 'cooldown' && (
+                <div>
+                  <label className="block text-[11px] font-bold text-indigo-900 mb-1">
+                    একই প্রোডাক্ট কত দিন পর রিপোস্ট হবে (Cooldown Days)
+                  </label>
+                  <select
+                    value={config.repostCooldownDays || 3}
+                    onChange={(e) =>
+                      setConfig({ ...config, repostCooldownDays: Number(e.target.value) })
+                    }
+                    className="w-full px-3 py-2 text-xs bg-white border border-indigo-200 rounded-xl focus:ring-2 focus:ring-indigo-500 focus:outline-none font-bold text-gray-900"
+                  >
+                    <option value={1}>১ দিন পর রিপোস্ট</option>
+                    <option value={3}>৩ দিন পর রিপোস্ট (Recommended)</option>
+                    <option value={7}>৭ দিন পর রিপোস্ট</option>
+                    <option value={14}>১৪ দিন পর রিপোস্ট</option>
+                    <option value={30}>৩০ দিন পর রিপোস্ট</option>
+                  </select>
+                </div>
+              )}
+
+              <p className="text-[11px] text-indigo-900/80 leading-relaxed">
+                নন-স্টপ সাইকেল মোডে স্টকে থাকা সব প্রোডাক্ট একের পর এক পোস্ট হওয়ার পর বিরতি ছাড়াই পরবর্তী সাইকেল শুরু করে আবার প্রথম থেকে নতুন করে পোস্ট হতে থাকবে।
+              </p>
+            </div>
+
             {/* Checkbox Options */}
             <div className="pt-2 border-t border-gray-100 space-y-3">
               <label className="flex items-center gap-3 cursor-pointer">
                 <input
                   type="checkbox"
-                  checked={config.autoPostOnAdd}
-                  onChange={(e) => setConfig({ ...config, autoPostOnAdd: e.target.checked })}
+                  checked={Boolean(config.autoPostOnAdd)}
+                  onChange={(e) =>
+                    setConfig({
+                      ...config,
+                      autoPostOnAdd: e.target.checked,
+                      instantPostExplicitlySet: true,
+                    })
+                  }
                   className="w-4 h-4 text-blue-600 rounded border-gray-300 focus:ring-blue-500 cursor-pointer"
                 />
                 <span className="text-xs font-bold text-gray-800">
-                  নতুন প্রোডাক্ট যোগ করার সাথে সাথে স্বয়ংক্রিয়ভাবে পেজে পোস্ট করুন (Auto-Post)
+                  নতুন প্রোডাক্ট যোগ করার সাথে সাথেই তাৎক্ষণিক পোস্ট করুন (Instant Post — বন্ধ রাখলে শুধু সাইকেল অনুযায়ী অটো পোস্ট হবে)
                 </span>
               </label>
 

@@ -8,6 +8,12 @@ import { Product } from '../../types';
 import { useStore } from '../../context/StoreContext';
 import { formatBDT } from '../../utils/currency';
 import { calculateDiscount } from '../../utils/pricing';
+import {
+  pickDefaultColorName,
+  pickDefaultSizeName,
+  getEffectiveVariantPrice,
+  getEffectiveVariantSellingPrice,
+} from '../../utils/productVariants';
 import { WhatsAppIcon } from '../common/WhatsAppIcon';
 import { getProductShortPath, getProductShortUrl, getProductShortCode } from '../../utils/productUrl';
 import { ShoppingBag, Star, Eye, AlertCircle, Edit, Check, Package, Image as ImageIcon, Flame } from 'lucide-react';
@@ -29,23 +35,27 @@ export const ProductCard: React.FC<ProductCardProps> = ({ product }) => {
     navigateToProduct,
   } = useStore();
 
+  const defaultColor = pickDefaultColorName(product);
+  const defaultSize = pickDefaultSizeName(product);
+  const displayPrice = getEffectiveVariantPrice(product, defaultColor, defaultSize);
+  const displaySellingPrice = getEffectiveVariantSellingPrice(product, defaultColor, defaultSize);
+
   const isOutOfStock = product.stockQuantity <= 0;
   const isLowStock = product.stockQuantity > 0 && product.stockQuantity <= 5;
   const isStaff = currentUser?.role === 'moderator' || currentUser?.role === 'admin';
 
   // Auto-calculated discount info
-  const discount = calculateDiscount(
-    product.sellingPrice !== undefined && product.sellingPrice !== null ? product.sellingPrice : product.originalPrice,
-    product.price
-  );
+  const discount = calculateDiscount(displaySellingPrice, displayPrice);
 
   const productPath = getProductShortPath(product);
   const productUrl = getProductShortUrl(product);
 
+  const defaultVariantDesc = [defaultColor, defaultSize].filter(Boolean).join(', ');
+
   const whatsappUrl = `https://wa.me/8801570243005?text=${encodeURIComponent(
     `Hello! I would like to order this product:
-📦 Product: ${product.title}
-💰 Price: ${formatBDT(product.price)}
+📦 Product: ${product.title}${defaultVariantDesc ? ` (${defaultVariantDesc})` : ''}
+💰 Price: ${formatBDT(displayPrice)}
 🔗 Link: ${productUrl}
 
 My Delivery Address:`
@@ -240,7 +250,7 @@ My Delivery Address:`
             <span className="text-[10px] sm:text-xs text-gray-400 block font-medium">Price</span>
             <div className="flex items-baseline gap-1.5 flex-wrap">
               <span className="text-sm sm:text-base lg:text-lg font-black text-gray-900 font-mono">
-                {formatBDT(product.price)}
+                {formatBDT(displayPrice)}
               </span>
               {discount.hasDiscount && (
                 <span className="text-[10px] sm:text-xs text-gray-400 line-through font-mono">

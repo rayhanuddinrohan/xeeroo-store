@@ -6,6 +6,7 @@
 import React from 'react';
 import { useStore } from '../../context/StoreContext';
 import { formatBDT } from '../../utils/currency';
+import { getCartItemUnitPrice, getCartItemImage, getEffectiveVariantStock } from '../../utils/productVariants';
 import { WhatsAppIcon } from '../common/WhatsAppIcon';
 import { ShoppingBag, X, Trash2, ArrowRight, ShieldCheck, AlertCircle, Package, Sparkles } from 'lucide-react';
 
@@ -49,12 +50,14 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
 
   const cartItemsText = cart
     .map((item, idx) => {
+      const liveProd = products.find(p => p.id === item.product.id) || item.product;
+      const unitPrice = getCartItemUnitPrice({ ...item, product: liveProd });
       const variantParts = [
         item.selectedColor ? `Color: ${item.selectedColor}` : null,
         item.selectedSize ? `Size: ${item.selectedSize}` : null,
       ].filter(Boolean);
       const variantSuffix = variantParts.length > 0 ? ` [${variantParts.join(' | ')}]` : '';
-      return `${idx + 1}. ${item.product.title}${variantSuffix} x ${item.quantity} = ${formatBDT(item.product.price * item.quantity)}`;
+      return `${idx + 1}. ${item.product.title}${variantSuffix} x ${item.quantity} = ${formatBDT(unitPrice * item.quantity)}`;
     })
     .join('\n');
 
@@ -122,8 +125,12 @@ My Delivery Address:`
                 </button>
               </div>
             ) : (
-              cart.map(({ product, quantity, selectedColor, selectedSize }, idx) => {
-                const maxStock = product.stockQuantity;
+              cart.map((item, idx) => {
+                const { product, quantity, selectedColor, selectedSize } = item;
+                const liveProd = products.find(p => p.id === product.id) || product;
+                const maxStock = getEffectiveVariantStock(liveProd, selectedColor, selectedSize);
+                const unitPrice = getCartItemUnitPrice({ ...item, product: liveProd });
+                const itemImg = getCartItemImage(item, liveProd);
                 const isMax = quantity >= maxStock;
                 const itemKey = `${product.id}-${selectedColor || 'none'}-${selectedSize || 'none'}-${idx}`;
 
@@ -132,9 +139,9 @@ My Delivery Address:`
                     key={itemKey}
                     className="flex gap-3.5 p-3 rounded-xl border border-gray-100 bg-gray-50/50 hover:bg-gray-50 transition-colors"
                   >
-                    {product.images && product.images[0] ? (
+                    {itemImg ? (
                       <img
-                        src={product.images[0]}
+                        src={itemImg}
                         alt={product.title}
                         className="w-16 h-16 rounded-lg object-cover bg-gray-200 shrink-0"
                       />
@@ -180,9 +187,9 @@ My Delivery Address:`
                           )}
 
                           <span className="text-[11px] font-mono text-gray-400 block mt-0.5">
-                            {formatBDT(product.price)} each
+                            {formatBDT(unitPrice)} each
                           </span>
-                          {(products.find(p => p.id === product.id)?.requireFullPayment ?? product.requireFullPayment) && (
+                          {(liveProd.requireFullPayment ?? product.requireFullPayment) && (
                             <span className="inline-block mt-1 text-[9px] font-black uppercase tracking-wide text-rose-700 bg-rose-50 border border-rose-200 px-1.5 py-0.5 rounded">
                               Prepaid Only • No COD
                             </span>
@@ -219,7 +226,7 @@ My Delivery Address:`
                         </div>
 
                         <span className="text-xs font-bold text-gray-900 font-mono">
-                          {formatBDT(product.price * quantity)}
+                          {formatBDT(unitPrice * quantity)}
                         </span>
                       </div>
 

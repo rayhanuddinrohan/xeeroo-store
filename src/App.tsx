@@ -103,7 +103,7 @@ const AppContent: React.FC = () => {
       <Navbar onOpenCart={handleOpenCart} />
 
       {/* Main Content Area */}
-      <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6">
+      <main className="flex-1 w-full px-3 sm:px-6 lg:px-8 py-5">
         {viewMode === 'store' && (
           <div>
             <HeroBanner />
@@ -172,7 +172,7 @@ const AppContent: React.FC = () => {
 
       {/* XEEROO Official Global Footer */}
       <footer className="bg-slate-950 text-slate-300 border-t border-slate-800 mt-16 pt-12 pb-8 text-xs">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+        <div className="w-full px-3 sm:px-6 lg:px-8">
           <div className="grid grid-cols-1 md:grid-cols-4 gap-8 mb-10 pb-8 border-b border-slate-800">
             {/* Col 1: Brand */}
             <div className="space-y-3 md:col-span-1">

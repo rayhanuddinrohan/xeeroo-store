@@ -7,6 +7,18 @@ import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { useStore } from '../../context/StoreContext';
 import { formatBDT } from '../../utils/currency';
 import { calculateDiscount } from '../../utils/pricing';
+import {
+  normalizeProductColors,
+  normalizeProductSizes,
+  findColorVariant,
+  findSizeVariant,
+  getVariantImages,
+  pickDefaultColorName,
+  pickDefaultSizeName,
+  getEffectiveVariantPrice,
+  getEffectiveVariantSellingPrice,
+  getEffectiveVariantStock,
+} from '../../utils/productVariants';
 import { XEEROO_CONTACT } from '../../data/mockData';
 import { WhatsAppIcon } from '../common/WhatsAppIcon';
 import { UserAvatar } from '../common/UserAvatar';
@@ -114,16 +126,57 @@ export const ProductDetail: React.FC = () => {
     (products.length > 0 && !selectedProductId ? products[0] : undefined);
   const category = categories.find(c => c.id === product?.categoryId);
 
-  // Auto-calculated discount percentage and total savings amount
+  // Parsed color & size options
+  const productColors = useMemo(() => {
+    return normalizeProductColors(product?.colors);
+  }, [product?.colors]);
+
+  const productSizes = useMemo(() => {
+    return normalizeProductSizes(product?.sizes);
+  }, [product?.sizes]);
+
+  const [activeImageIndex, setActiveImageIndex] = useState(0);
+  const [imageViewMode, setImageViewMode] = useState<'gallery' | 'color' | 'size'>('color');
+  const [selectedQuantity, setSelectedQuantity] = useState(1);
+  const [isLightboxOpen, setIsLightboxOpen] = useState(false);
+  const [activeTab, setActiveTab] = useState<'overview' | 'specs' | 'reviews' | 'warranty'>('overview');
+
+  // Multi-Color & Multi-Size variant selection state
+  const [selectedColor, setSelectedColor] = useState<string>('');
+  const [selectedSize, setSelectedSize] = useState<string>('');
+
+  const activeColorName = useMemo(() => {
+    if (!product) return '';
+    return selectedColor || pickDefaultColorName(product) || '';
+  }, [product, selectedColor]);
+
+  const activeSizeName = useMemo(() => {
+    if (!product) return '';
+    return selectedSize || pickDefaultSizeName(product) || '';
+  }, [product, selectedSize]);
+
+  const activePrice = useMemo(() => {
+    if (!product) return 0;
+    return getEffectiveVariantPrice(product, activeColorName, activeSizeName);
+  }, [product, activeColorName, activeSizeName]);
+
+  const activeSellingPrice = useMemo(() => {
+    if (!product) return undefined;
+    return getEffectiveVariantSellingPrice(product, activeColorName, activeSizeName);
+  }, [product, activeColorName, activeSizeName]);
+
+  const activeStock = useMemo(() => {
+    if (!product) return 0;
+    return getEffectiveVariantStock(product, activeColorName, activeSizeName);
+  }, [product, activeColorName, activeSizeName]);
+
+  // Auto-calculated discount percentage and total savings amount for active variant
   const discount = useMemo(() => {
     if (!product) {
       return calculateDiscount(0, 0);
     }
-    return calculateDiscount(
-      product.sellingPrice !== undefined && product.sellingPrice !== null ? product.sellingPrice : product.originalPrice,
-      product.price
-    );
-  }, [product?.sellingPrice, product?.originalPrice, product?.price]);
+    return calculateDiscount(activeSellingPrice, activePrice);
+  }, [product, activeSellingPrice, activePrice]);
 
   // Related products dynamically from the exact same category (excluding current product), with priority items first
   const relatedProducts = useMemo(() => {
@@ -140,31 +193,6 @@ export const ProductDetail: React.FC = () => {
       })
       .slice(0, 4);
   }, [products, product?.categoryId, product?.id]);
-
-  // Parsed color & size options
-  const productColors = useMemo(() => {
-    if (!product?.colors || !Array.isArray(product.colors)) return [];
-    return product.colors.map(c => {
-      if (typeof c === 'string') {
-        return { name: c, hex: '#111827' };
-      }
-      return { name: c.name, hex: c.hex || '#111827' };
-    });
-  }, [product?.colors]);
-
-  const productSizes = useMemo(() => {
-    if (!product?.sizes || !Array.isArray(product.sizes)) return [];
-    return product.sizes.filter(Boolean);
-  }, [product?.sizes]);
-
-  const [activeImageIndex, setActiveImageIndex] = useState(0);
-  const [selectedQuantity, setSelectedQuantity] = useState(1);
-  const [isLightboxOpen, setIsLightboxOpen] = useState(false);
-  const [activeTab, setActiveTab] = useState<'overview' | 'specs' | 'reviews' | 'warranty'>('overview');
-
-  // Multi-Color & Multi-Size variant selection state
-  const [selectedColor, setSelectedColor] = useState<string>('');
-  const [selectedSize, setSelectedSize] = useState<string>('');
 
   // Interactive Product Review & Rating System State
   const [reviewRating, setReviewRating] = useState(5);
@@ -279,20 +307,31 @@ export const ProductDetail: React.FC = () => {
         trackViewContent(product);
       }
 
-      if (product.colors && Array.isArray(product.colors) && product.colors.length > 0) {
-        const firstCol = product.colors[0];
-        setSelectedColor(typeof firstCol === 'string' ? firstCol : firstCol.name);
-      } else {
-        setSelectedColor('');
-      }
+      const defaultCol = pickDefaultColorName(product) || '';
+      const defaultSz = pickDefaultSizeName(product) || '';
+      setSelectedColor(defaultCol);
+      setSelectedSize(defaultSz);
 
-      if (product.sizes && Array.isArray(product.sizes) && product.sizes.length > 0) {
-        setSelectedSize(product.sizes[0]);
+      const defColVar = findColorVariant(product, defaultCol);
+      const defSzVar = findSizeVariant(product, defaultSz);
+      if (getVariantImages(defColVar).length > 0) {
+        setImageViewMode('color');
+      } else if (getVariantImages(defSzVar).length > 0) {
+        setImageViewMode('size');
       } else {
-        setSelectedSize('');
+        setImageViewMode('gallery');
       }
+    } else {
+      setImageViewMode('gallery');
     }
   }, [product?.id]);
+
+  // Keep selected quantity clamped to the active color's stock
+  useEffect(() => {
+    if (activeStock > 0 && selectedQuantity > activeStock) {
+      setSelectedQuantity(activeStock);
+    }
+  }, [activeStock, selectedQuantity]);
 
   if (!product) {
     if (isProductsLoading || isRemoteFetching || products.length === 0) {
@@ -327,28 +366,62 @@ export const ProductDetail: React.FC = () => {
     );
   }
 
-  const isOutOfStock = product.stockQuantity <= 0;
-  const isLowStock = product.stockQuantity > 0 && product.stockQuantity <= 5;
+  const isOutOfStock = activeStock <= 0;
+  const isLowStock = activeStock > 0 && activeStock <= 5;
   const isStaff = currentUser?.role === 'moderator' || currentUser?.role === 'admin';
 
   const handleQuantityChange = (delta: number) => {
     setSelectedQuantity(prev => {
       const next = prev + delta;
       if (next < 1) return 1;
-      if (next > product.stockQuantity) return product.stockQuantity;
+      if (next > activeStock) return Math.max(1, activeStock);
       return next;
     });
   };
 
+  const handleSelectColor = (colorName: string) => {
+    setSelectedColor(colorName);
+    const colVariant = findColorVariant(product, colorName);
+    if (getVariantImages(colVariant).length > 0) {
+      setImageViewMode('color');
+      setActiveImageIndex(0);
+    } else if (imageViewMode === 'color') {
+      const szVariant = findSizeVariant(product, activeSizeName);
+      setImageViewMode(getVariantImages(szVariant).length > 0 ? 'size' : 'gallery');
+      setActiveImageIndex(0);
+    }
+    const nextVariantStock = getEffectiveVariantStock(product, colorName, activeSizeName);
+    if (nextVariantStock > 0) {
+      setSelectedQuantity(prev => Math.max(1, Math.min(prev, nextVariantStock)));
+    }
+  };
+
+  const handleSelectSize = (sizeName: string) => {
+    setSelectedSize(sizeName);
+    const sizeVariant = findSizeVariant(product, sizeName);
+    if (getVariantImages(sizeVariant).length > 0) {
+      setImageViewMode('size');
+      setActiveImageIndex(0);
+    } else if (imageViewMode === 'size') {
+      const colVariant = findColorVariant(product, activeColorName);
+      setImageViewMode(getVariantImages(colVariant).length > 0 ? 'color' : 'gallery');
+      setActiveImageIndex(0);
+    }
+    const nextVariantStock = getEffectiveVariantStock(product, activeColorName, sizeName);
+    if (nextVariantStock > 0) {
+      setSelectedQuantity(prev => Math.max(1, Math.min(prev, nextVariantStock)));
+    }
+  };
+
   const handleAddToCart = () => {
     if (!isOutOfStock) {
-      addToCart(product, selectedQuantity, selectedColor || undefined, selectedSize || undefined);
+      addToCart(product, selectedQuantity, activeColorName || undefined, activeSizeName || undefined);
     }
   };
 
   const handleBuyNow = () => {
     if (!isOutOfStock) {
-      addToCart(product, selectedQuantity, selectedColor || undefined, selectedSize || undefined);
+      addToCart(product, selectedQuantity, activeColorName || undefined, activeSizeName || undefined);
       openCheckoutModal();
     }
   };
@@ -359,23 +432,106 @@ export const ProductDetail: React.FC = () => {
     navigateToDashboard('products');
   };
 
-  const currentImage =
-    (product.images && product.images[activeImageIndex]) ||
-    (product.images && product.images[0]) ||
-    '';
+  const activeColorVariant = findColorVariant(product, activeColorName);
+  const activeSizeVariant = findSizeVariant(product, activeSizeName);
+  const activeColorImages = getVariantImages(activeColorVariant);
+  const activeSizeImages = getVariantImages(activeSizeVariant);
+
+  // Unified ordered slide list combining active variant images (multiple!), product gallery, and other variant photos
+  const viewerSlides = (() => {
+    const slides: {
+      url: string;
+      source: 'color' | 'size' | 'gallery';
+      tag?: string;
+      variantName?: string;
+    }[] = [];
+    const seen = new Set<string>();
+    const colorImgs = activeColorImages;
+    const sizeImgs = activeSizeImages;
+    const galleryImgs = Array.isArray(product.images) ? product.images.filter(Boolean) : [];
+
+    const pushList = (
+      urls: string[],
+      source: 'color' | 'size' | 'gallery',
+      label?: string,
+      variantName?: string
+    ) => {
+      urls.forEach((url, idx) => {
+        if (!url || seen.has(url)) return;
+        seen.add(url);
+        const countSuffix = urls.length > 1 ? ` (${idx + 1}/${urls.length})` : '';
+        slides.push({
+          url,
+          source,
+          tag: label ? `${label}${countSuffix}` : undefined,
+          variantName,
+        });
+      });
+    };
+
+    if (imageViewMode === 'size') {
+      if (sizeImgs.length > 0) {
+        pushList(sizeImgs, 'size', `Size: ${activeSizeVariant?.name || ''}`, activeSizeVariant?.name);
+      }
+      if (colorImgs.length > 0) {
+        pushList(colorImgs, 'color', `Color: ${activeColorVariant?.name || ''}`, activeColorVariant?.name);
+      }
+      pushList(galleryImgs, 'gallery');
+    } else if (imageViewMode === 'color') {
+      if (colorImgs.length > 0) {
+        pushList(colorImgs, 'color', `Color: ${activeColorVariant?.name || ''}`, activeColorVariant?.name);
+      }
+      if (sizeImgs.length > 0) {
+        pushList(sizeImgs, 'size', `Size: ${activeSizeVariant?.name || ''}`, activeSizeVariant?.name);
+      }
+      pushList(galleryImgs, 'gallery');
+    } else {
+      pushList(galleryImgs, 'gallery');
+      if (colorImgs.length > 0) {
+        pushList(colorImgs, 'color', `Color: ${activeColorVariant?.name || ''}`, activeColorVariant?.name);
+      }
+      if (sizeImgs.length > 0) {
+        pushList(sizeImgs, 'size', `Size: ${activeSizeVariant?.name || ''}`, activeSizeVariant?.name);
+      }
+    }
+
+    // Append remaining color & size variation images so all variation photos remain accessible
+    productColors.forEach(c => {
+      if (c.name.toLowerCase() === activeColorName.toLowerCase()) return;
+      const imgs = getVariantImages(c);
+      if (imgs.length > 0) {
+        pushList(imgs, 'color', `Color: ${c.name}`, c.name);
+      }
+    });
+    productSizes.forEach(sz => {
+      if (sz.name.toLowerCase() === activeSizeName.toLowerCase()) return;
+      const imgs = getVariantImages(sz);
+      if (imgs.length > 0) {
+        pushList(imgs, 'size', `Size: ${sz.name}`, sz.name);
+      }
+    });
+
+    return slides;
+  })();
+
+  const safeImageIndex =
+    viewerSlides.length > 0 ? Math.min(activeImageIndex, viewerSlides.length - 1) : 0;
+  const activeSlide = viewerSlides[safeImageIndex];
+  const currentImage = activeSlide?.url || '';
+  const activeVariantBanner = activeSlide?.tag || null;
 
   const productPath = getProductShortPath(product);
   const productUrl = getProductShortUrl(product);
 
   const variantMessageLines = [
-    selectedColor ? `🎨 Color: ${selectedColor}` : null,
-    selectedSize ? `📏 Size: ${selectedSize}` : null,
+    activeColorName ? `🎨 Color: ${activeColorName}` : null,
+    activeSizeName ? `📏 Size: ${activeSizeName}` : null,
   ].filter(Boolean).join('\n');
 
   const whatsappOrderUrl = `https://wa.me/8801570243005?text=${encodeURIComponent(
     `Hello! I would like to order this product:
 📦 Product: ${product.title}
-${variantMessageLines ? `${variantMessageLines}\n` : ''}💰 Price: ${formatBDT(product.price * selectedQuantity)}
+${variantMessageLines ? `${variantMessageLines}\n` : ''}💰 Price: ${formatBDT(activePrice * selectedQuantity)}
 🔢 Quantity: ${selectedQuantity}
 🔗 Link: ${productUrl}
 
@@ -383,7 +539,7 @@ My Delivery Address:`
   )}`;
 
   return (
-    <div className="max-w-6xl mx-auto py-4 space-y-12">
+    <div className="w-full py-4 space-y-12">
       {/* Breadcrumb & Navigation */}
       <div className="flex flex-wrap items-center justify-between gap-4">
         <a
@@ -425,11 +581,52 @@ My Delivery Address:`
                     onClick={() => setIsLightboxOpen(true)}
                   />
 
+                  {/* Slide Counter Pill */}
+                  {viewerSlides.length > 1 && (
+                    <div className="absolute top-3 right-3 px-2.5 py-1 rounded-full bg-black/70 text-white text-[11px] font-bold font-mono backdrop-blur-xs shadow-sm z-10">
+                      {safeImageIndex + 1} / {viewerSlides.length}
+                    </div>
+                  )}
+
+                  {/* Inline Prev / Next Slide Arrows on Main Image */}
+                  {viewerSlides.length > 1 && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setActiveImageIndex(prev => (prev <= 0 ? viewerSlides.length - 1 : prev - 1));
+                        }}
+                        className="absolute left-2.5 top-1/2 -translate-y-1/2 z-10 p-2 rounded-full bg-black/60 hover:bg-black/85 text-white border border-white/20 shadow-md transition-all cursor-pointer"
+                        aria-label="Previous product image"
+                      >
+                        <ChevronLeft className="w-5 h-5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setActiveImageIndex(prev => (prev >= viewerSlides.length - 1 ? 0 : prev + 1));
+                        }}
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 z-10 p-2 rounded-full bg-black/60 hover:bg-black/85 text-white border border-white/20 shadow-md transition-all cursor-pointer"
+                        aria-label="Next product image"
+                      >
+                        <ChevronRight className="w-5 h-5" />
+                      </button>
+                    </>
+                  )}
+
+                  {activeVariantBanner && (
+                    <div className="absolute bottom-3 left-3 px-2.5 py-1 rounded-lg bg-black/75 text-white text-[11px] font-bold backdrop-blur-xs shadow-sm z-10">
+                      {activeVariantBanner}
+                    </div>
+                  )}
+
                   {/* Full view button overlay */}
                   <button
                     id="btn-open-full-view"
                     onClick={() => setIsLightboxOpen(true)}
-                    className="absolute bottom-3 right-3 px-3 py-1.5 rounded-lg bg-black/75 hover:bg-black text-white text-xs font-semibold flex items-center gap-1.5 backdrop-blur-xs transition-all shadow-md cursor-pointer"
+                    className="absolute bottom-3 right-3 px-3 py-1.5 rounded-lg bg-black/75 hover:bg-black text-white text-xs font-semibold flex items-center gap-1.5 backdrop-blur-xs transition-all shadow-md cursor-pointer z-10"
                     title="Open full view image"
                   >
                     <Maximize2 className="w-3.5 h-3.5" />
@@ -452,24 +649,38 @@ My Delivery Address:`
               )}
             </div>
 
-            {/* Thumbnail selector */}
-            {product.images.length > 1 && (
+            {/* Thumbnail selector (shows all variant + gallery images) */}
+            {viewerSlides.length > 0 && (
               <div className="flex items-center gap-3 overflow-x-auto pb-2">
-                {product.images.map((imgUrl, idx) => (
+                {viewerSlides.map((slide, idx) => (
                   <button
-                    key={idx}
+                    key={`${slide.url}-${idx}`}
+                    type="button"
                     onClick={() => setActiveImageIndex(idx)}
                     className={`relative w-20 h-20 rounded-lg overflow-hidden border-2 transition-all shrink-0 cursor-pointer ${
-                      activeImageIndex === idx
-                        ? 'border-blue-600 ring-2 ring-blue-100'
-                        : 'border-gray-200 hover:border-gray-300 opacity-70 hover:opacity-100'
+                      safeImageIndex === idx
+                        ? slide.source === 'color'
+                          ? 'border-purple-600 ring-2 ring-purple-200'
+                          : slide.source === 'size'
+                          ? 'border-blue-600 ring-2 ring-blue-200'
+                          : 'border-blue-600 ring-2 ring-blue-100'
+                        : 'border-gray-200 hover:border-gray-300 opacity-80 hover:opacity-100'
                     }`}
                   >
                     <img
-                      src={imgUrl}
-                      alt={`Thumbnail ${idx + 1}`}
+                      src={slide.url}
+                      alt={slide.tag || `Thumbnail ${idx + 1}`}
                       className="w-full h-full object-cover"
                     />
+                    {slide.source !== 'gallery' && (
+                      <span
+                        className={`absolute bottom-0 inset-x-0 text-[9px] font-bold text-white text-center truncate px-1 py-0.5 ${
+                          slide.source === 'color' ? 'bg-purple-700/85' : 'bg-blue-700/85'
+                        }`}
+                      >
+                        {slide.variantName || (slide.source === 'color' ? activeColorVariant?.name : activeSizeVariant?.name)}
+                      </span>
+                    )}
                   </button>
                 ))}
               </div>
@@ -556,7 +767,7 @@ My Delivery Address:`
                 <div className="space-y-1.5">
                   <div className="flex items-baseline gap-3 flex-wrap">
                     <span className="text-3xl sm:text-4xl font-extrabold text-gray-900 font-mono tracking-tight">
-                      {formatBDT(product.price)}
+                      {formatBDT(activePrice)}
                     </span>
                     {discount.hasDiscount && (
                       <>
@@ -582,17 +793,19 @@ My Delivery Address:`
                   {isOutOfStock ? (
                     <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold bg-gray-100 text-gray-700">
                       <span className="w-2 h-2 rounded-full bg-gray-400"></span>
-                      Currently Out of Stock (0 pcs)
+                      {(activeColorName || activeSizeName)
+                        ? `${[activeColorName, activeSizeName].filter(Boolean).join(' / ')}: Out of Stock (0 pcs)`
+                        : 'Currently Out of Stock (0 pcs)'}
                     </span>
                   ) : isLowStock ? (
                     <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold bg-amber-50 text-amber-800 border border-amber-200">
                       <span className="w-2 h-2 rounded-full bg-amber-500 animate-ping"></span>
-                      Low Inventory: Only {product.stockQuantity} pcs remaining
+                      Low Inventory: Only {activeStock} pcs remaining
                     </span>
                   ) : (
                     <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-800 border border-emerald-200">
                       <span className="w-2 h-2 rounded-full bg-emerald-500"></span>
-                      In Stock ({product.stockQuantity} pcs available)
+                      In Stock ({activeStock} pcs available)
                     </span>
                   )}
                 </div>
@@ -634,38 +847,132 @@ My Delivery Address:`
                   <div className="space-y-2">
                     <div className="flex items-center justify-between text-xs">
                       <span className="font-bold text-gray-800">
-                        Color: <span className="text-purple-700 font-extrabold">{selectedColor || productColors[0].name}</span>
+                        Color: <span className="text-purple-700 font-extrabold">{activeColorName}</span>
                       </span>
                       <span className="text-[10px] text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full font-bold">
-                        Auto-selected
+                        {activeStock > 0 ? `${activeStock} pcs • ${formatBDT(activePrice)}` : 'Out of stock'}
                       </span>
                     </div>
                     <div className="flex flex-wrap gap-2">
                       {productColors.map((c) => {
-                        const isChosen = (selectedColor || productColors[0].name).toLowerCase() === c.name.toLowerCase();
+                        const isChosen = activeColorName.toLowerCase() === c.name.toLowerCase();
+                        const colStock = c.stockQuantity !== undefined ? c.stockQuantity : product.stockQuantity;
+                        const colOut = colStock <= 0;
+                        const hasCustomPrice = c.price !== undefined && c.price > 0 && c.price !== product.price;
+                        const colImgs = getVariantImages(c);
+                        const colThumb = colImgs[0];
                         return (
                           <button
                             key={c.name}
                             type="button"
-                            onClick={() => setSelectedColor(c.name)}
+                            onClick={() => handleSelectColor(c.name)}
                             className={`inline-flex items-center gap-2 px-3.5 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer border ${
                               isChosen
                                 ? 'bg-purple-600 text-white border-purple-600 shadow-sm ring-2 ring-purple-300 ring-offset-1 scale-[1.02]'
+                                : colOut
+                                ? 'bg-gray-100 text-gray-400 border-gray-200 opacity-75 hover:opacity-100'
                                 : 'bg-white text-gray-800 border-gray-300 hover:border-gray-400 hover:bg-gray-50'
                             }`}
                           >
-                            <span
-                              className={`w-3.5 h-3.5 rounded-full border shrink-0 ${
-                                isChosen ? 'border-white/50 shadow-xs' : 'border-black/20'
-                              }`}
-                              style={{ backgroundColor: c.hex || '#111827' }}
-                            />
-                            <span>{c.name}</span>
+                            {colThumb ? (
+                              <img
+                                src={colThumb}
+                                alt={c.name}
+                                className={`w-5 h-5 rounded-full object-cover border shrink-0 ${
+                                  isChosen ? 'border-white/70 shadow-xs' : 'border-black/20'
+                                }`}
+                              />
+                            ) : (
+                              <span
+                                className={`w-3.5 h-3.5 rounded-full border shrink-0 ${
+                                  isChosen ? 'border-white/50 shadow-xs' : 'border-black/20'
+                                }`}
+                                style={{ backgroundColor: c.hex || '#111827' }}
+                              />
+                            )}
+                            <span className={colOut && !isChosen ? 'line-through' : ''}>{c.name}</span>
+                            {colImgs.length > 1 && (
+                              <span
+                                className={`text-[9px] font-bold px-1.5 py-0.5 rounded-full ${
+                                  isChosen
+                                    ? 'bg-white/25 text-white'
+                                    : 'bg-purple-50 text-purple-700 border border-purple-200'
+                                }`}
+                              >
+                                {colImgs.length} photos
+                              </span>
+                            )}
+                            {hasCustomPrice && (
+                              <span
+                                className={`text-[10px] font-mono px-1.5 py-0.5 rounded ${
+                                  isChosen
+                                    ? 'bg-white/20 text-white'
+                                    : 'bg-blue-50 text-blue-700 border border-blue-200'
+                                }`}
+                              >
+                                {formatBDT(c.price!)}
+                              </span>
+                            )}
+                            {c.stockQuantity !== undefined && (
+                              <span
+                                className={`text-[10px] font-mono ${
+                                  isChosen
+                                    ? 'text-purple-100'
+                                    : colOut
+                                    ? 'text-rose-500 font-bold'
+                                    : 'text-gray-500'
+                                }`}
+                              >
+                                ({colOut ? '0' : `${c.stockQuantity}`})
+                              </span>
+                            )}
                             {isChosen && <Check className="w-3.5 h-3.5 ml-0.5" />}
                           </button>
                         );
                       })}
                     </div>
+
+                    {/* All Photos for Selected Color Variant */}
+                    {activeColorImages.length > 0 && (
+                      <div className="pt-2 space-y-1.5">
+                        <div className="flex items-center justify-between text-[11px]">
+                          <span className="font-bold text-purple-800">
+                            {activeColorName} Photos ({activeColorImages.length})
+                          </span>
+                          <span className="text-[10px] text-gray-500">Click any photo to view large</span>
+                        </div>
+                        <div className="flex items-center gap-2 overflow-x-auto pb-1">
+                          {activeColorImages.map((imgUrl, idx) => {
+                            const slideIdx = viewerSlides.findIndex(s => s.url === imgUrl);
+                            const isCurrent = currentImage === imgUrl;
+                            return (
+                              <button
+                                key={`${imgUrl}-${idx}`}
+                                type="button"
+                                onClick={() => {
+                                  setImageViewMode('color');
+                                  if (slideIdx >= 0) setActiveImageIndex(slideIdx);
+                                }}
+                                className={`relative w-14 h-14 sm:w-16 sm:h-16 rounded-xl overflow-hidden border-2 shrink-0 transition-all cursor-pointer ${
+                                  isCurrent
+                                    ? 'border-purple-600 ring-2 ring-purple-200 scale-[1.03]'
+                                    : 'border-purple-200 hover:border-purple-400 opacity-85 hover:opacity-100'
+                                }`}
+                              >
+                                <img
+                                  src={imgUrl}
+                                  alt={`${activeColorName} photo ${idx + 1}`}
+                                  className="w-full h-full object-cover"
+                                />
+                                <span className="absolute top-0.5 right-0.5 px-1 rounded bg-black/70 text-[9px] font-bold text-white">
+                                  #{idx + 1}
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
                   </div>
                 )}
 
@@ -674,31 +981,125 @@ My Delivery Address:`
                   <div className="space-y-2">
                     <div className="flex items-center justify-between text-xs">
                       <span className="font-bold text-gray-800">
-                        Size: <span className="text-blue-700 font-extrabold">{selectedSize || productSizes[0]}</span>
+                        Size: <span className="text-blue-700 font-extrabold">{activeSizeName}</span>
                       </span>
                       <span className="text-[10px] text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full font-bold">
-                        Auto-selected
+                        {activeStock > 0 ? `${activeStock} pcs • ${formatBDT(activePrice)}` : 'Out of stock'}
                       </span>
                     </div>
                     <div className="flex flex-wrap gap-2">
-                      {productSizes.map((s) => {
-                        const isChosen = (selectedSize || productSizes[0]).toLowerCase() === s.toLowerCase();
+                      {productSizes.map((sz) => {
+                        const isChosen = activeSizeName.toLowerCase() === sz.name.toLowerCase();
+                        const szStock = sz.stockQuantity !== undefined ? sz.stockQuantity : product.stockQuantity;
+                        const szOut = szStock <= 0;
+                        const hasCustomPrice = sz.price !== undefined && sz.price > 0 && sz.price !== product.price;
+                        const szImgs = getVariantImages(sz);
+                        const szThumb = szImgs[0];
                         return (
                           <button
-                            key={s}
+                            key={sz.name}
                             type="button"
-                            onClick={() => setSelectedSize(s)}
-                            className={`min-w-10 px-3.5 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer border ${
+                            onClick={() => handleSelectSize(sz.name)}
+                            className={`inline-flex items-center gap-1.5 min-w-10 px-3.5 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer border ${
                               isChosen
                                 ? 'bg-blue-600 text-white border-blue-600 shadow-sm ring-2 ring-blue-300 ring-offset-1 scale-[1.02]'
+                                : szOut
+                                ? 'bg-gray-100 text-gray-400 border-gray-200 opacity-75 hover:opacity-100'
                                 : 'bg-white text-gray-800 border-gray-300 hover:border-gray-400 hover:bg-gray-50'
                             }`}
                           >
-                            <span>{s}</span>
+                            {szThumb && (
+                              <img
+                                src={szThumb}
+                                alt={sz.name}
+                                className={`w-5 h-5 rounded object-cover border shrink-0 ${
+                                  isChosen ? 'border-white/70' : 'border-gray-300'
+                                }`}
+                              />
+                            )}
+                            <span className={szOut && !isChosen ? 'line-through' : ''}>{sz.name}</span>
+                            {szImgs.length > 1 && (
+                              <span
+                                className={`text-[9px] font-bold px-1.5 py-0.5 rounded-full ${
+                                  isChosen
+                                    ? 'bg-white/25 text-white'
+                                    : 'bg-blue-50 text-blue-700 border border-blue-200'
+                                }`}
+                              >
+                                {szImgs.length} photos
+                              </span>
+                            )}
+                            {hasCustomPrice && (
+                              <span
+                                className={`text-[10px] font-mono px-1.5 py-0.5 rounded ${
+                                  isChosen
+                                    ? 'bg-white/20 text-white'
+                                    : 'bg-blue-50 text-blue-700 border border-blue-200'
+                                }`}
+                              >
+                                {formatBDT(sz.price!)}
+                              </span>
+                            )}
+                            {sz.stockQuantity !== undefined && (
+                              <span
+                                className={`text-[10px] font-mono ${
+                                  isChosen
+                                    ? 'text-blue-100'
+                                    : szOut
+                                    ? 'text-rose-500 font-bold'
+                                    : 'text-gray-500'
+                                }`}
+                              >
+                                ({szOut ? '0' : `${sz.stockQuantity}`})
+                              </span>
+                            )}
+                            {isChosen && <Check className="w-3.5 h-3.5 ml-0.5" />}
                           </button>
                         );
                       })}
                     </div>
+
+                    {/* All Photos for Selected Size Variant */}
+                    {activeSizeImages.length > 0 && (
+                      <div className="pt-2 space-y-1.5">
+                        <div className="flex items-center justify-between text-[11px]">
+                          <span className="font-bold text-blue-800">
+                            Size {activeSizeName} Photos ({activeSizeImages.length})
+                          </span>
+                          <span className="text-[10px] text-gray-500">Click any photo to view large</span>
+                        </div>
+                        <div className="flex items-center gap-2 overflow-x-auto pb-1">
+                          {activeSizeImages.map((imgUrl, idx) => {
+                            const slideIdx = viewerSlides.findIndex(s => s.url === imgUrl);
+                            const isCurrent = currentImage === imgUrl;
+                            return (
+                              <button
+                                key={`${imgUrl}-${idx}`}
+                                type="button"
+                                onClick={() => {
+                                  setImageViewMode('size');
+                                  if (slideIdx >= 0) setActiveImageIndex(slideIdx);
+                                }}
+                                className={`relative w-14 h-14 sm:w-16 sm:h-16 rounded-xl overflow-hidden border-2 shrink-0 transition-all cursor-pointer ${
+                                  isCurrent
+                                    ? 'border-blue-600 ring-2 ring-blue-200 scale-[1.03]'
+                                    : 'border-blue-200 hover:border-blue-400 opacity-85 hover:opacity-100'
+                                }`}
+                              >
+                                <img
+                                  src={imgUrl}
+                                  alt={`${activeSizeName} photo ${idx + 1}`}
+                                  className="w-full h-full object-cover"
+                                />
+                                <span className="absolute top-0.5 right-0.5 px-1 rounded bg-black/70 text-[9px] font-bold text-white">
+                                  #{idx + 1}
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
@@ -721,7 +1122,7 @@ My Delivery Address:`
                   </span>
                   <button
                     onClick={() => handleQuantityChange(1)}
-                    disabled={isOutOfStock || selectedQuantity >= product.stockQuantity}
+                    disabled={isOutOfStock || selectedQuantity >= activeStock}
                     className="px-3.5 py-3 text-sm font-bold text-gray-600 hover:bg-gray-100 disabled:opacity-40 transition-colors cursor-pointer"
                   >
                     +
@@ -747,7 +1148,7 @@ My Delivery Address:`
                     className="flex-1 inline-flex items-center justify-center gap-2.5 px-6 py-3.5 rounded-xl text-sm font-bold bg-blue-600 hover:bg-blue-700 text-white shadow-lg shadow-blue-600/25 transition-all cursor-pointer hover:scale-[1.01] active:scale-98"
                   >
                     <CheckCircle className="w-5 h-5 text-white shrink-0" />
-                    <span>Order Online Now ({formatBDT(product.price * selectedQuantity)})</span>
+                    <span>Order Online Now ({formatBDT(activePrice * selectedQuantity)})</span>
                   </button>
                 )}
               </div>
@@ -808,7 +1209,7 @@ My Delivery Address:`
                       target="_blank"
                       rel="noreferrer"
                       onClick={() => {
-                        addToCart(product, selectedQuantity, selectedColor || undefined, selectedSize || undefined);
+                        addToCart(product, selectedQuantity, activeColorName || undefined, activeSizeName || undefined);
                       }}
                       className="inline-flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl bg-[#25D366]/10 hover:bg-[#25D366]/20 text-[#128C7E] font-bold text-xs border border-[#25D366]/30 transition-all cursor-pointer"
                       title="Order via WhatsApp (also saves to your cart)"
@@ -999,7 +1400,7 @@ My Delivery Address:`
                           <span className="font-bold text-rose-600">Out of Stock</span>
                         ) : (
                           <span className="font-bold text-emerald-600">
-                            In Stock ({product.stockQuantity} units available)
+                            In Stock ({activeStock} units available{(activeColorName || activeSizeName) ? ` • ${[activeColorName, activeSizeName].filter(Boolean).join(' / ')}` : ''})
                           </span>
                         )}
                       </td>
@@ -1013,7 +1414,7 @@ My Delivery Address:`
                     <tr className="border-b border-gray-100">
                       <td className="py-3 px-4 font-bold text-gray-600">Price</td>
                       <td className="py-3 px-4 font-black font-mono text-emerald-600 text-sm">
-                        {formatBDT(product.price)}
+                        {formatBDT(activePrice)}
                       </td>
                     </tr>
                     <tr className="border-b border-gray-100 bg-gray-50/70">
@@ -1564,7 +1965,7 @@ My Delivery Address:`
 
                 <div className="p-4 pt-0 border-t border-gray-50 mt-3 flex items-center justify-between">
                   <span className="text-sm font-black text-gray-950 font-mono">
-                    {formatBDT(relProduct.price)}
+                    {formatBDT(getEffectiveVariantPrice(relProduct, pickDefaultColorName(relProduct), pickDefaultSizeName(relProduct)))}
                   </span>
                   <span className="text-xs font-bold text-blue-600 group-hover:underline">
                     View Details →
@@ -1584,9 +1985,15 @@ My Delivery Address:`
           <div className="w-full max-w-5xl flex items-center justify-between text-white pb-3 mb-2">
             <div className="text-xs font-semibold text-gray-300 flex items-center gap-2">
               <span>{product.title}</span>
+              {activeVariantBanner && (
+                <>
+                  <span>•</span>
+                  <span className="text-purple-300 font-bold">{activeVariantBanner}</span>
+                </>
+              )}
               <span>•</span>
               <span>
-                {activeImageIndex + 1} / {product.images.length || 1}
+                {safeImageIndex + 1} / {viewerSlides.length || 1}
               </span>
             </div>
             <button
@@ -1602,11 +2009,11 @@ My Delivery Address:`
           {/* Main Full-Size Image Frame */}
           <div className="relative w-full max-w-5xl h-[70vh] max-h-[750px] flex items-center justify-center">
             {/* Prev Image Button */}
-            {product.images.length > 1 && (
+            {viewerSlides.length > 1 && (
               <button
                 onClick={() =>
                   setActiveImageIndex(prev =>
-                    prev === 0 ? product.images.length - 1 : prev - 1
+                    prev <= 0 ? viewerSlides.length - 1 : prev - 1
                   )
                 }
                 className="absolute left-2 sm:left-4 z-10 p-2.5 rounded-full bg-black/60 hover:bg-black/80 text-white border border-white/20 transition-all cursor-pointer"
@@ -1623,11 +2030,11 @@ My Delivery Address:`
             />
 
             {/* Next Image Button */}
-            {product.images.length > 1 && (
+            {viewerSlides.length > 1 && (
               <button
                 onClick={() =>
                   setActiveImageIndex(prev =>
-                    prev === product.images.length - 1 ? 0 : prev + 1
+                    prev >= viewerSlides.length - 1 ? 0 : prev + 1
                   )
                 }
                 className="absolute right-2 sm:right-4 z-10 p-2.5 rounded-full bg-black/60 hover:bg-black/80 text-white border border-white/20 transition-all cursor-pointer"
@@ -1639,21 +2046,21 @@ My Delivery Address:`
           </div>
 
           {/* Thumbnails in Lightbox */}
-          {product.images.length > 1 && (
+          {viewerSlides.length > 1 && (
             <div className="flex items-center gap-2 mt-4 max-w-5xl overflow-x-auto p-1">
-              {product.images.map((imgUrl, idx) => (
+              {viewerSlides.map((slide, idx) => (
                 <button
-                  key={idx}
+                  key={`${slide.url}-${idx}`}
                   onClick={() => setActiveImageIndex(idx)}
                   className={`relative w-14 h-14 rounded-lg overflow-hidden border-2 transition-all shrink-0 cursor-pointer ${
-                    activeImageIndex === idx
+                    safeImageIndex === idx
                       ? 'border-white ring-2 ring-white/50'
                       : 'border-white/20 opacity-60 hover:opacity-100'
                   }`}
                 >
                   <img
-                    src={imgUrl}
-                    alt={`Thumbnail ${idx + 1}`}
+                    src={slide.url}
+                    alt={slide.tag || `Thumbnail ${idx + 1}`}
                     className="w-full h-full object-cover"
                   />
                 </button>

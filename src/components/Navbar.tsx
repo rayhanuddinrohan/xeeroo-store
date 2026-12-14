@@ -232,7 +232,7 @@ export const Navbar: React.FC<NavbarProps> = ({ onOpenCart }) => {
         {/* =========================================================================
             DESKTOP VIEW (hidden on mobile, visible on md: screens and above)
            ========================================================================= */}
-        <div className="hidden md:block max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+        <div className="hidden md:block w-full px-4 sm:px-6 lg:px-8">
           <div className="flex items-center justify-between h-16 gap-4">
             {/* Logo & Brand - Strictly XEEROO only */}
             <div className="flex items-center gap-3 shrink-0">
@@ -320,7 +320,7 @@ export const Navbar: React.FC<NavbarProps> = ({ onOpenCart }) => {
 
             {/* Desktop Search bar with Real-time Dropdown Popup (Hidden on admin dashboard) */}
             {viewMode !== 'dashboard' && (
-              <div ref={searchContainerRef} className="flex-1 max-w-md relative">
+              <div ref={searchContainerRef} className="flex-1 max-w-2xl relative">
               <form onSubmit={handleSearchSubmit} className="relative">
                 <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-gray-400">
                   <Search className="w-4 h-4" />

@@ -96,8 +96,8 @@ export const FacebookSettingsModal: React.FC<FacebookSettingsModalProps> = ({
       : DEFAULT_FACEBOOK_CONFIG.websiteUrl;
     await updateFacebookConfig({ ...config, websiteUrl: cleanedWebsiteUrl });
     addToast(
-      config.enabled && config.autoPostOnAdd
-        ? 'Facebook Auto-Post active! New products will publish to your page automatically.'
+      config.enabled && (config.autoPostInStock !== false || config.autoPostOnAdd)
+        ? 'Facebook Website Cycle Auto-Post active!'
         : 'Facebook settings saved successfully.',
       'success'
     );
@@ -129,7 +129,7 @@ export const FacebookSettingsModal: React.FC<FacebookSettingsModalProps> = ({
                 </span>
               </div>
               <p className="text-xs text-blue-200 mt-0.5">
-                Automatically post newly added products with high-res photos and order link to Facebook.
+                Automatically cycle and post in-stock website products with photos and order links to Facebook.
               </p>
             </div>
           </div>
@@ -137,25 +137,25 @@ export const FacebookSettingsModal: React.FC<FacebookSettingsModalProps> = ({
 
         {/* Body */}
         <form onSubmit={handleSave} className="p-6 space-y-4 text-xs">
-          {/* Enable Toggle Switch */}
-          <div className="flex items-center justify-between p-4 bg-blue-50/60 border border-blue-100 rounded-2xl">
+          {/* Primary Enable Toggle Switch: Website Cycle */}
+          <div className="flex items-center justify-between p-4 bg-indigo-50/70 border border-indigo-200 rounded-2xl">
             <div className="flex items-center gap-3">
               <div
                 className={`w-10 h-10 rounded-xl flex items-center justify-center ${
-                  config.enabled && config.autoPostOnAdd
-                    ? 'bg-blue-600 text-white'
+                  config.enabled && config.autoPostInStock !== false
+                    ? 'bg-indigo-600 text-white'
                     : 'bg-gray-200 text-gray-500'
                 }`}
               >
                 <Share2 className="w-5 h-5" />
               </div>
               <div>
-                <label htmlFor="fb-auto-toggle" className="text-xs font-bold text-gray-900 cursor-pointer">
-                  Auto-Post Newly Created Products
+                <label htmlFor="fb-instock-toggle" className="text-xs font-bold text-gray-900 cursor-pointer">
+                  Auto-Post In-Stock Products (Website Cycle)
                 </label>
                 <p className="text-[11px] text-gray-500">
-                  {config.enabled && config.autoPostOnAdd
-                    ? 'Active: Products will publish directly to Page on creation'
+                  {config.enabled && config.autoPostInStock !== false
+                    ? 'Active: In-stock products post automatically by cycle schedule'
                     : 'Inactive'}
                 </p>
               </div>
@@ -163,12 +163,48 @@ export const FacebookSettingsModal: React.FC<FacebookSettingsModalProps> = ({
 
             <label className="relative inline-flex items-center cursor-pointer">
               <input
-                id="fb-auto-toggle"
+                id="fb-instock-toggle"
                 type="checkbox"
-                checked={config.enabled && config.autoPostOnAdd}
+                checked={config.enabled && config.autoPostInStock !== false}
                 onChange={(e) => {
                   const val = e.target.checked;
-                  setConfig({ ...config, enabled: val, autoPostOnAdd: val });
+                  setConfig({
+                    ...config,
+                    enabled: val || Boolean(config.autoPostOnAdd),
+                    autoPostInStock: val,
+                  });
+                }}
+                className="sr-only peer"
+              />
+              <div className="w-11 h-6 bg-gray-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-indigo-600"></div>
+            </label>
+          </div>
+
+          {/* Secondary Optional Switch: Instant Post Immediately On Add */}
+          <div className="flex items-center justify-between p-3.5 bg-blue-50/50 border border-blue-100 rounded-2xl">
+            <div>
+              <label htmlFor="fb-auto-toggle" className="text-xs font-bold text-gray-900 cursor-pointer">
+                Instant Auto-Post Immediately on Product Add
+              </label>
+              <p className="text-[11px] text-gray-500">
+                {config.enabled && config.autoPostOnAdd
+                  ? 'Active: Posts immediately right when added (bypasses waiting for cycle)'
+                  : 'OFF (Recommended): New products wait for the automatic cycle instead of posting immediately'}
+              </p>
+            </div>
+            <label className="relative inline-flex items-center cursor-pointer">
+              <input
+                id="fb-auto-toggle"
+                type="checkbox"
+                checked={config.enabled && Boolean(config.autoPostOnAdd)}
+                onChange={(e) => {
+                  const val = e.target.checked;
+                  setConfig({
+                    ...config,
+                    enabled: val || config.autoPostInStock !== false,
+                    autoPostOnAdd: val,
+                    instantPostExplicitlySet: true,
+                  });
                 }}
                 className="sr-only peer"
               />

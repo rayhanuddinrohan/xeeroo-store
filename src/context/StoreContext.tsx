@@ -67,6 +67,8 @@ import {
   saveFirestoreFacebookConfig,
   fetchFirestoreFacebookConfig,
   subscribeToFirestoreFacebookConfig,
+  claimFacebookAutoPostSlot,
+  completeFacebookAutoPostSlot,
   saveFirestoreCheckoutSettings,
   fetchFirestoreCheckoutSettings,
   subscribeToFirestoreCheckoutSettings,
@@ -87,6 +89,7 @@ import {
   saveStoredFacebookConfig,
   publishProductToFacebook,
   verifyFacebookPage,
+  pickNextEligibleInStockProduct,
 } from '../utils/facebook';
 import { playNotificationChime } from '../utils/audio';
 import { TelegramConfig, FacebookConfig } from '../types';
@@ -98,6 +101,18 @@ import {
 } from '../utils/shipping';
 import { syncBusinessKoroProductsToFirestore } from '../services/productImportService';
 import { parseRouteFromLocation, syncBrowserUrl } from '../utils/router';
+import {
+  getEffectiveVariantPrice,
+  getEffectiveVariantStock,
+  getEffectiveVariantImage,
+  getCartItemUnitPrice,
+  normalizeProductColors,
+  normalizeProductSizes,
+  pickDefaultColorName,
+  pickDefaultSizeName,
+  computeTotalStockFromColors,
+  computeTotalStockFromSizes,
+} from '../utils/productVariants';
 import {
   generateAlphanumericId,
   generateShortCode,
@@ -122,6 +137,9 @@ interface StoreContextType {
     customCaption?: string,
     explicitProductUrl?: string
   ) => Promise<{ success: boolean; message: string; postUrl?: string; postId?: string }>;
+  runNextInStockFacebookAutoPost: (
+    manualTrigger?: boolean
+  ) => Promise<{ success: boolean; message: string; productTitle?: string; postUrl?: string }>;
   migrateProductsToAlphanumericIds: () => Promise<{ success: boolean; message: string; totalChecked: number; migratedCount: number }>;
 
   // Store-wide Guest Checkout Toggle (Admin Controlled)
@@ -2794,43 +2812,44 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     selectedColor?: string,
     selectedSize?: string
   ) => {
-    if (product.stockQuantity <= 0) {
-      addToast(`Sorry, "${product.title}" is currently out of stock.`, 'warning');
+    const liveProduct = products.find(p => p.id === product.id) || product;
+
+    // Determine default color (prefer first in-stock color) and size (prefer first in-stock size)
+    const chosenColor = selectedColor || pickDefaultColorName(liveProduct);
+    const chosenSize = selectedSize || pickDefaultSizeName(liveProduct);
+
+    const effectiveStock = getEffectiveVariantStock(liveProduct, chosenColor, chosenSize);
+    const effectivePrice = getEffectiveVariantPrice(liveProduct, chosenColor, chosenSize);
+    const effectiveImage = getEffectiveVariantImage(liveProduct, chosenColor, chosenSize);
+
+    if (effectiveStock <= 0) {
+      const variantLabel = [chosenColor, chosenSize].filter(Boolean).join(' / ');
+      addToast(
+        `Sorry, "${liveProduct.title}"${variantLabel ? ` (${variantLabel})` : ''} is currently out of stock.`,
+        'warning'
+      );
       return;
     }
 
-    // Determine default color and size if not explicitly provided
-    const chosenColor =
-      selectedColor ||
-      (product.colors && product.colors.length > 0
-        ? typeof product.colors[0] === 'string'
-          ? product.colors[0]
-          : (product.colors[0] as any)?.name
-        : undefined);
-
-    const chosenSize =
-      selectedSize ||
-      (product.sizes && product.sizes.length > 0 ? product.sizes[0] : undefined);
-
     const existingCartItem = cart.find(
       item =>
-        item.product.id === product.id &&
+        item.product.id === liveProduct.id &&
         (item.selectedColor || '') === (chosenColor || '') &&
         (item.selectedSize || '') === (chosenSize || '')
     );
 
     const currentInCartQty = existingCartItem ? existingCartItem.quantity : 0;
-    const availableToAdd = Math.max(0, product.stockQuantity - currentInCartQty);
+    const availableToAdd = Math.max(0, effectiveStock - currentInCartQty);
     const addedQuantity = Math.min(Math.max(1, quantity), availableToAdd);
 
     if (addedQuantity > 0) {
-      trackAddToCart(product, addedQuantity);
+      trackAddToCart({ ...liveProduct, price: effectivePrice }, addedQuantity);
     }
 
     setCart(prev => {
       const existingIndex = prev.findIndex(
         item =>
-          item.product.id === product.id &&
+          item.product.id === liveProduct.id &&
           (item.selectedColor || '') === (chosenColor || '') &&
           (item.selectedSize || '') === (chosenSize || '')
       );
@@ -2838,30 +2857,52 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       if (existingIndex > -1) {
         const existing = prev[existingIndex];
         const nextQty = existing.quantity + quantity;
-        if (nextQty > product.stockQuantity) {
-          addToast(`Maximum available stock reached (${product.stockQuantity} units)`, 'warning');
+        if (nextQty > effectiveStock) {
+          const variantLabel = [chosenColor, chosenSize].filter(Boolean).join(' / ');
+          addToast(
+            `Maximum available stock reached (${effectiveStock} units${variantLabel ? ` for ${variantLabel}` : ''})`,
+            'warning'
+          );
           return prev.map((item, idx) =>
-            idx === existingIndex ? { ...item, quantity: product.stockQuantity } : item
+            idx === existingIndex
+              ? {
+                  ...item,
+                  product: liveProduct,
+                  quantity: effectiveStock,
+                  unitPrice: effectivePrice,
+                  ...(effectiveImage ? { variantImage: effectiveImage } : {}),
+                }
+              : item
           );
         }
-        addToast(`Updated ${product.title} quantity to ${nextQty}`, 'success');
+        addToast(`Updated ${liveProduct.title} quantity to ${nextQty}`, 'success');
         return prev.map((item, idx) =>
-          idx === existingIndex ? { ...item, quantity: nextQty } : item
+          idx === existingIndex
+            ? {
+                ...item,
+                product: liveProduct,
+                quantity: nextQty,
+                unitPrice: effectivePrice,
+                ...(effectiveImage ? { variantImage: effectiveImage } : {}),
+              }
+            : item
         );
       } else {
-        const initialQty = Math.min(quantity, product.stockQuantity);
+        const initialQty = Math.min(quantity, effectiveStock);
         const variantDesc = [chosenColor && `Color: ${chosenColor}`, chosenSize && `Size: ${chosenSize}`]
           .filter(Boolean)
           .join(', ');
         addToast(
-          `Added "${product.title}"${variantDesc ? ` (${variantDesc})` : ''} to cart`,
+          `Added "${liveProduct.title}"${variantDesc ? ` (${variantDesc})` : ''} to cart`,
           'success'
         );
         return [
           ...prev,
           {
-            product,
+            product: liveProduct,
             quantity: initialQty,
+            unitPrice: effectivePrice,
+            ...(effectiveImage ? { variantImage: effectiveImage } : {}),
             selectedColor: chosenColor,
             selectedSize: chosenSize,
           },
@@ -2884,14 +2925,24 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     const product = products.find(p => p.id === productId);
     if (!product) return;
 
-    const safeQty = Math.min(quantity, product.stockQuantity);
     setCart(prev =>
       prev.map(item => {
         const match =
           item.product.id === productId &&
           (selectedColor === undefined || (item.selectedColor || '') === selectedColor) &&
           (selectedSize === undefined || (item.selectedSize || '') === selectedSize);
-        return match ? { ...item, quantity: safeQty } : item;
+        if (!match) return item;
+        const maxVariantStock = getEffectiveVariantStock(product, item.selectedColor, item.selectedSize);
+        const safeQty = Math.min(quantity, maxVariantStock);
+        const effectivePrice = getEffectiveVariantPrice(product, item.selectedColor, item.selectedSize);
+        const effectiveImage = getEffectiveVariantImage(product, item.selectedColor, item.selectedSize);
+        return {
+          ...item,
+          product,
+          quantity: safeQty,
+          unitPrice: effectivePrice,
+          ...(effectiveImage ? { variantImage: effectiveImage } : {}),
+        };
       })
     );
   };
@@ -2922,7 +2973,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   }, [cart]);
 
   const cartSubtotal = useMemo(() => {
-    return cart.reduce((acc, item) => acc + item.product.price * item.quantity, 0);
+    return cart.reduce((acc, item) => acc + getCartItemUnitPrice(item) * item.quantity, 0);
   }, [cart]);
 
   // Helper for dynamic delivery charge by location
@@ -2994,12 +3045,16 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       return null;
     }
 
-    // Validate inventory availability
+    // Validate inventory availability (supports per-color & per-size stock as well as shared product stock)
     for (const item of cart) {
       const product = products.find(p => p.id === item.product.id);
-      if (!product || product.stockQuantity < item.quantity) {
+      const variantAvailable = product
+        ? getEffectiveVariantStock(product, item.selectedColor, item.selectedSize)
+        : 0;
+      if (!product || variantAvailable < item.quantity) {
+        const variantLabel = [item.selectedColor, item.selectedSize].filter(Boolean).join(' / ');
         addToast(
-          `Insufficient stock for "${item.product.title}". Available: ${product ? product.stockQuantity : 0}`,
+          `Insufficient stock for "${item.product.title}"${variantLabel ? ` (${variantLabel})` : ''}. Available: ${variantAvailable}`,
           'error'
         );
         return null;
@@ -3067,30 +3122,85 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       ...(sanitizedPaymentDetails ? { paymentDetails: sanitizedPaymentDetails } : {}),
       createdAt: nowIso,
       updatedAt: nowIso,
-      items: cart.map(item => ({
-        id: `item-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`,
-        orderId,
-        productId: item.product.id,
-        quantity: item.quantity,
-        unitPrice: item.product.price,
-        productTitle: item.product.title,
-        productImage: item.product.images[0] || '',
-        ...(item.product.sku ? { sku: item.product.sku } : {}),
-        ...(item.selectedColor ? { selectedColor: item.selectedColor } : {}),
-        ...(item.selectedSize ? { selectedSize: item.selectedSize } : {}),
-      })),
+      items: cart.map(item => {
+        const liveProd = products.find(p => p.id === item.product.id) || item.product;
+        const effectiveUnitPrice = getEffectiveVariantPrice(liveProd, item.selectedColor, item.selectedSize);
+        const effectiveImage =
+          getEffectiveVariantImage(liveProd, item.selectedColor, item.selectedSize) ||
+          item.variantImage ||
+          item.product.images[0] ||
+          '';
+        return {
+          id: `item-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`,
+          orderId,
+          productId: item.product.id,
+          quantity: item.quantity,
+          unitPrice: effectiveUnitPrice,
+          productTitle: item.product.title,
+          productImage: effectiveImage,
+          ...(item.product.sku ? { sku: item.product.sku } : {}),
+          ...(item.selectedColor ? { selectedColor: item.selectedColor } : {}),
+          ...(item.selectedSize ? { selectedSize: item.selectedSize } : {}),
+        };
+      }),
     };
 
-    // Deduct stock locally and in Firestore database, and increment soldCount
+    // Deduct stock locally (per-color, per-size + total) and in Firestore database, and increment soldCount
     const updatedProductsList = products.map(p => {
-      const orderedQty = cart
-        .filter(ci => ci.product.id === p.id)
-        .reduce((sum, ci) => sum + ci.quantity, 0);
+      const orderedItemsForProd = cart.filter(ci => ci.product.id === p.id);
+      const orderedQty = orderedItemsForProd.reduce((sum, ci) => sum + ci.quantity, 0);
 
       if (orderedQty > 0) {
+        const normalizedColors = normalizeProductColors(p.colors);
+        let hasPerColorStockUpdate = false;
+        const updatedColors = normalizedColors.map(col => {
+          const colorQty = orderedItemsForProd
+            .filter(
+              ci => ci.selectedColor && ci.selectedColor.toLowerCase() === col.name.toLowerCase()
+            )
+            .reduce((sum, ci) => sum + ci.quantity, 0);
+          if (colorQty > 0 && col.stockQuantity !== undefined) {
+            hasPerColorStockUpdate = true;
+            return {
+              ...col,
+              stockQuantity: Math.max(0, col.stockQuantity - colorQty),
+            };
+          }
+          return col;
+        });
+
+        const normalizedSizes = normalizeProductSizes(p.sizes);
+        let hasPerSizeStockUpdate = false;
+        const updatedSizes = normalizedSizes.map(sz => {
+          const sizeQty = orderedItemsForProd
+            .filter(
+              ci => ci.selectedSize && ci.selectedSize.toLowerCase() === sz.name.toLowerCase()
+            )
+            .reduce((sum, ci) => sum + ci.quantity, 0);
+          if (sizeQty > 0 && sz.stockQuantity !== undefined) {
+            hasPerSizeStockUpdate = true;
+            return {
+              ...sz,
+              stockQuantity: Math.max(0, sz.stockQuantity - sizeQty),
+            };
+          }
+          return sz;
+        });
+
+        const totalFromColors = computeTotalStockFromColors(updatedColors);
+        const totalFromSizes = computeTotalStockFromSizes(updatedSizes);
+        const nextStockQuantity =
+          hasPerColorStockUpdate && totalFromColors !== null
+            ? totalFromColors
+            : hasPerSizeStockUpdate && totalFromSizes !== null
+            ? totalFromSizes
+            : Math.max(0, p.stockQuantity - orderedQty);
+
         const updatedProd = {
           ...p,
-          stockQuantity: Math.max(0, p.stockQuantity - orderedQty),
+          ...(updatedColors.length > 0 ? { colors: updatedColors } : {}),
+          ...(updatedSizes.length > 0 ? { sizes: updatedSizes } : {}),
+          stockQuantity: nextStockQuantity,
           soldCount: (p.soldCount || 0) + orderedQty,
           updatedAt: new Date().toISOString(),
         };
@@ -3262,6 +3372,174 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       return { success: false, message: msg };
     }
   };
+
+  // Refs for distributed website in-stock Facebook auto-posting (zero polling reads)
+  const productsRef = useRef<Product[]>(products);
+  const facebookConfigRef = useRef<FacebookConfig>(facebookConfig);
+  const isAutoPostingRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    productsRef.current = products;
+  }, [products]);
+
+  useEffect(() => {
+    facebookConfigRef.current = facebookConfig;
+  }, [facebookConfig]);
+
+  const runNextInStockFacebookAutoPost = async (
+    manualTrigger: boolean = false
+  ): Promise<{ success: boolean; message: string; productTitle?: string; postUrl?: string }> => {
+    if (isAutoPostingRef.current) {
+      return { success: false, message: 'একটি অটো-পোস্ট প্রসেস ইতিমধ্যে চলছে।' };
+    }
+
+    const activeCfg = facebookConfigRef.current;
+    const activeProducts = productsRef.current;
+
+    if (!activeCfg.enabled || !activeCfg.pageId || !activeCfg.accessToken) {
+      if (manualTrigger) {
+        addToast('Facebook Auto-Post সক্রিয় নেই অথবা Page ID/Token অনুপস্থিত।', 'warning');
+      }
+      return { success: false, message: 'Facebook Auto-Post disabled or credentials missing' };
+    }
+
+    if (!manualTrigger && activeCfg.autoPostInStock === false) {
+      return { success: false, message: 'In-stock auto-post disabled' };
+    }
+
+    const candidate = pickNextEligibleInStockProduct(activeProducts, activeCfg, Date.now());
+    if (!candidate) {
+      if (manualTrigger) {
+        addToast('কিউ-তে পোস্ট করার মতো কোনো স্টক প্রোডাক্ট বাকি নেই।', 'info');
+      }
+      return { success: false, message: 'কোনো যোগ্য ইন-স্টক প্রোডাক্ট পাওয়া যায়নি।' };
+    }
+
+    // Fast in-memory interval & lock check before starting a Firestore transaction
+    if (!manualTrigger) {
+      const nowMs = Date.now();
+      const intervalMin =
+        typeof activeCfg.autoPostIntervalMinutes === 'number' &&
+        activeCfg.autoPostIntervalMinutes >= 5
+          ? activeCfg.autoPostIntervalMinutes
+          : 60;
+      const lastRunMs = activeCfg.lastAutoRunAt ? new Date(activeCfg.lastAutoRunAt).getTime() : 0;
+      const lockUntilMs = activeCfg.autoPostLockUntil
+        ? new Date(activeCfg.autoPostLockUntil).getTime()
+        : 0;
+
+      if (lockUntilMs > nowMs) {
+        return { success: false, message: 'Auto-post lock active' };
+      }
+      if (lastRunMs > 0 && nowMs - lastRunMs < intervalMin * 60 * 1000) {
+        return { success: false, message: 'Cooldown active' };
+      }
+    }
+
+    isAutoPostingRef.current = true;
+    try {
+      // Atomic Firestore transaction ensures only ONE visitor/tab/server worker posts per interval
+      const claim = await claimFacebookAutoPostSlot(manualTrigger);
+      if (!claim.acquired || !claim.config) {
+        return { success: false, message: 'অন্য একটি সেশন বা সার্ভার ইতিমধ্যে পোস্ট প্রসেস করছে।' };
+      }
+
+      // Re-pick using authoritative claimed config
+      const targetProduct =
+        pickNextEligibleInStockProduct(productsRef.current, claim.config, Date.now()) || candidate;
+
+      const storeOrigin =
+        claim.config.websiteUrl ||
+        (typeof window !== 'undefined' ? window.location.origin : 'https://xeeroo.com');
+      const res = await publishProductToFacebook(targetProduct, claim.config, storeOrigin);
+
+      await completeFacebookAutoPostSlot(targetProduct.id, targetProduct.title, res.success, {
+        postId: res.postId,
+        postUrl: res.postUrl,
+      });
+
+      if (res.success) {
+        const nowIso = new Date().toISOString();
+        setProducts(prev =>
+          prev.map(p =>
+            p.id === targetProduct.id
+              ? {
+                  ...p,
+                  facebookPostId: res.postId,
+                  facebookPostUrl: res.postUrl,
+                  facebookPostedAt: nowIso,
+                }
+              : p
+          )
+        );
+        setFacebookConfig(prev => ({
+          ...prev,
+          lastAutoRunAt: nowIso,
+          autoPostLockUntil: '',
+          lastAutoPostedProductId: targetProduct.id,
+          lastAutoPostedProductTitle: targetProduct.title,
+        }));
+
+        if (manualTrigger || currentUserRef.current?.role === 'admin') {
+          addToast(
+            `✅ "${targetProduct.title}" স্বয়ংক্রিয়ভাবে ফেসবুক পেজে পোস্ট হয়েছে!`,
+            'success'
+          );
+        }
+
+        return {
+          success: true,
+          message: `"${targetProduct.title}" ফেসবুক পেজে পোস্ট সম্পন্ন হয়েছে!`,
+          productTitle: targetProduct.title,
+          postUrl: res.postUrl,
+        };
+      } else {
+        if (manualTrigger) {
+          addToast(res.message || 'ফেসবুক অটো-পোস্ট ব্যর্থ হয়েছে।', 'error');
+        }
+        return { success: false, message: res.message };
+      }
+    } catch (err: unknown) {
+      const error = err as { message?: string };
+      return {
+        success: false,
+        message: error.message || 'অটো-পোস্ট করার সময় ত্রুটি ঘটেছে।',
+      };
+    } finally {
+      isAutoPostingRef.current = false;
+    }
+  };
+
+  // Automatic website-driven in-stock Facebook posting (zero manual admin action required)
+  useEffect(() => {
+    if (!dbStatus.isConnected || isProductsLoading) return;
+    if (!facebookConfig.enabled || facebookConfig.autoPostInStock === false) return;
+    if (!facebookConfig.pageId || !facebookConfig.accessToken) return;
+
+    const initialTimer = setTimeout(() => {
+      runNextInStockFacebookAutoPost(false).catch(() => {
+        // silent background runner
+      });
+    }, 5500);
+
+    const intervalTimer = setInterval(() => {
+      runNextInStockFacebookAutoPost(false).catch(() => {
+        // silent background runner
+      });
+    }, 60 * 1000);
+
+    return () => {
+      clearTimeout(initialTimer);
+      clearInterval(intervalTimer);
+    };
+  }, [
+    dbStatus.isConnected,
+    isProductsLoading,
+    facebookConfig.enabled,
+    facebookConfig.autoPostInStock,
+    facebookConfig.pageId,
+    facebookConfig.accessToken,
+  ]);
 
   // Retroactively assign/generate 15 to 20-digit alphanumeric IDs for all products
   const migrateProductsToAlphanumericIds = async (): Promise<{
@@ -3613,6 +3891,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     facebookConfig,
     updateFacebookConfig,
     postProductToFacebook,
+    runNextInStockFacebookAutoPost,
     migrateProductsToAlphanumericIds,
 
     // Store-wide Guest Checkout Toggle

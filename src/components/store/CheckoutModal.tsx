@@ -7,6 +7,7 @@ import React, { useState, useMemo, useEffect, useRef } from 'react';
 import { useStore } from '../../context/StoreContext';
 import { ShippingAddress, Order } from '../../types';
 import { formatBDT } from '../../utils/currency';
+import { getCartItemUnitPrice, getCartItemImage } from '../../utils/productVariants';
 import { WhatsAppIcon } from '../common/WhatsAppIcon';
 import { BANGLADESH_DISTRICTS } from '../../data/bangladeshDistricts';
 import { trackInitiateCheckout } from '../../utils/pixel.js';
@@ -311,12 +312,14 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
     try {
       const cartItemsText = cart
         .map((item, idx) => {
+          const liveProd = products.find(p => p.id === item.product.id) || item.product;
+          const unitPrice = getCartItemUnitPrice({ ...item, product: liveProd });
           const variantParts = [
             item.selectedColor ? `Color: ${item.selectedColor}` : null,
             item.selectedSize ? `Size: ${item.selectedSize}` : null,
           ].filter(Boolean);
           const variantSuffix = variantParts.length > 0 ? ` [${variantParts.join(' | ')}]` : '';
-          return `${idx + 1}. ${item.product.title}${variantSuffix} x ${item.quantity} = ${formatBDT(item.product.price * item.quantity)}`;
+          return `${idx + 1}. ${item.product.title}${variantSuffix} x ${item.quantity} = ${formatBDT(unitPrice * item.quantity)}`;
         })
         .join('\n');
 
@@ -717,14 +720,18 @@ Please confirm and dispatch the order. Thank you!`;
                 </span>
               </div>
               <div className="space-y-2 max-h-36 overflow-y-auto pr-1">
-                {cart.map((item, idx) => (
+                {cart.map((item, idx) => {
+                  const liveProd = products.find(p => p.id === item.product.id) || item.product;
+                  const unitPrice = getCartItemUnitPrice({ ...item, product: liveProd });
+                  const itemImg = getCartItemImage(item, liveProd);
+                  return (
                   <div
                     key={`${item.product.id}-${item.selectedColor || ''}-${item.selectedSize || ''}-${idx}`}
                     className="flex items-center justify-between gap-2 text-xs bg-white p-2 rounded-lg border border-gray-100"
                   >
-                    {item.product.images && item.product.images[0] ? (
+                    {itemImg ? (
                       <img
-                        src={item.product.images[0]}
+                        src={itemImg}
                         alt={item.product.title}
                         className="w-8 h-8 rounded object-cover bg-gray-100 shrink-0"
                       />
@@ -750,14 +757,15 @@ Please confirm and dispatch the order. Thank you!`;
                         </div>
                       )}
                       <span className="text-[10px] text-gray-500 block mt-0.5">
-                        {formatBDT(item.product.price)} × {item.quantity}
+                        {formatBDT(unitPrice)} × {item.quantity}
                       </span>
                     </div>
                     <span className="font-bold text-gray-900 font-mono text-xs">
-                      {formatBDT(item.product.price * item.quantity)}
+                      {formatBDT(unitPrice * item.quantity)}
                     </span>
                   </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
 
