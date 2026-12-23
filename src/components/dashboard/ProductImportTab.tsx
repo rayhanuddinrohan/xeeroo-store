@@ -3,11 +3,20 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { useStore } from '../../context/StoreContext';
-import { Product } from '../../types';
+import { BusinessKoroStockSyncResult, BusinessKoroSyncConfig, Product } from '../../types';
 import { formatBDT } from '../../utils/currency';
 import { scrapeProductFromAnyUrl } from '../../utils/productScraper';
+import {
+  fetchBusinessKoroServerStatus,
+  triggerBusinessKoroStockSync,
+} from '../../services/productImportService';
+import {
+  DEFAULT_BUSINESSKORO_SYNC_CONFIG,
+  saveFirestoreBusinessKoroSyncConfig,
+  subscribeToFirestoreBusinessKoroSyncConfig,
+} from '../../lib/firebase';
 import {
   DownloadCloud,
   UploadCloud,
@@ -36,6 +45,9 @@ import {
   ShieldCheck,
   Clipboard,
   Plus,
+  ShieldAlert,
+  Activity,
+  Clock,
 } from 'lucide-react';
 
 interface ExternalProductPreview {
@@ -95,22 +107,14 @@ export const ProductImportTab: React.FC = () => {
   const [activeImportMode, setActiveImportMode] = useState<'businesskoro' | 'url-scraper' | 'api-feed' | 'json'>('businesskoro');
   const [isDirectSyncing, setIsDirectSyncing] = useState(false);
 
-  // Business Koro API States
-  const [bkApiKey, setBkApiKey] = useState(() => {
-    try {
-      return localStorage.getItem('bk_api_key') || 'bkr_aad2d61b33846e51b56d3c413c8b3c1d94f7e6602ee5fd0c';
-    } catch {
-      return 'bkr_aad2d61b33846e51b56d3c413c8b3c1d94f7e6602ee5fd0c';
-    }
+  // Business Koro API States (key lives strictly server-side in BUSINESSKORO_API_KEY)
+  const [bkServerConfigured, setBkServerConfigured] = useState<boolean | null>(null);
+  const [bkSyncConfig, setBkSyncConfig] = useState<BusinessKoroSyncConfig>({
+    ...DEFAULT_BUSINESSKORO_SYNC_CONFIG,
   });
-  const [bkOrigin, setBkOrigin] = useState(() => {
-    try {
-      return localStorage.getItem('bk_origin') || 'https://xeeroo.com';
-    } catch {
-      return 'https://xeeroo.com';
-    }
-  });
-  const [bkShowKey, setBkShowKey] = useState(false);
+  const [isSavingBkConfig, setIsSavingBkConfig] = useState(false);
+  const [isStockSyncing, setIsStockSyncing] = useState(false);
+  const [bkStockResult, setBkStockResult] = useState<BusinessKoroStockSyncResult | null>(null);
   const [isLoadingBk, setIsLoadingBk] = useState(false);
   const [bkError, setBkError] = useState<string | null>(null);
   const [bkProducts, setBkProducts] = useState<Array<{
@@ -129,6 +133,20 @@ export const ProductImportTab: React.FC = () => {
   const [bkAdjustmentValue, setBkAdjustmentValue] = useState<number>(20); // +20%
   const [bkAdjustmentDir, setBkAdjustmentDir] = useState<'increase' | 'decrease'>('increase');
   const [isImportingBk, setIsImportingBk] = useState(false);
+
+  useEffect(() => {
+    let mounted = true;
+    fetchBusinessKoroServerStatus().then((status) => {
+      if (mounted) setBkServerConfigured(status.configured);
+    });
+    const unsub = subscribeToFirestoreBusinessKoroSyncConfig((cfg) => {
+      if (mounted) setBkSyncConfig(cfg);
+    });
+    return () => {
+      mounted = false;
+      unsub();
+    };
+  }, []);
 
   // Single URL Scraper States
   const [singleUrl, setSingleUrl] = useState('');
@@ -166,39 +184,62 @@ export const ProductImportTab: React.FC = () => {
   // ==============================================================
   // 0. Business Koro API Handlers (Bangladesh Dropshipping)
   // ==============================================================
+  const handleSaveBkSyncConfig = async (
+    patch: Partial<{
+      autoStockSyncEnabled: boolean;
+      syncIntervalMinutes: number;
+      restockDefaultQty: number;
+      matchByTitle: boolean;
+    }>
+  ) => {
+    setIsSavingBkConfig(true);
+    const next = {
+      autoStockSyncEnabled: patch.autoStockSyncEnabled ?? bkSyncConfig.autoStockSyncEnabled,
+      syncIntervalMinutes: patch.syncIntervalMinutes ?? bkSyncConfig.syncIntervalMinutes,
+      restockDefaultQty: patch.restockDefaultQty ?? bkSyncConfig.restockDefaultQty,
+      matchByTitle: patch.matchByTitle ?? bkSyncConfig.matchByTitle,
+    };
+    setBkSyncConfig((prev) => ({ ...prev, ...next }));
+    const ok = await saveFirestoreBusinessKoroSyncConfig(next);
+    setIsSavingBkConfig(false);
+    if (ok) {
+      addToast('Auto stock sync settings saved.', 'success');
+    } else {
+      addToast('Could not save auto stock sync settings.', 'error');
+    }
+  };
+
+  const handleRunBkStockSyncNow = async () => {
+    setIsStockSyncing(true);
+    setBkError(null);
+    try {
+      const res = await triggerBusinessKoroStockSync({
+        restockDefaultQty: bkSyncConfig.restockDefaultQty,
+        matchByTitle: bkSyncConfig.matchByTitle,
+      });
+      setBkStockResult(res);
+      addToast(
+        `Matched ${res.matchedCount} products • Updated ${res.updatedCount} (OOS: ${res.outOfStockCount}, Restocked: ${res.restockedCount})`,
+        'success'
+      );
+    } catch (err: any) {
+      const msg = err.message || 'Stock sync failed.';
+      setBkError(msg);
+      addToast(msg, 'error');
+    } finally {
+      setIsStockSyncing(false);
+    }
+  };
+
   const handleFetchBkProducts = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
-    if (!bkApiKey.trim()) {
-      setBkError('Business Koro API key is required. Please paste your x-api-key.');
-      return;
-    }
-
     setIsLoadingBk(true);
     setBkError(null);
 
-    // Save to localStorage for convenience
     try {
-      localStorage.setItem('bk_api_key', bkApiKey.trim());
-      if (bkOrigin.trim()) {
-        localStorage.setItem('bk_origin', bkOrigin.trim());
-      } else {
-        localStorage.removeItem('bk_origin');
-      }
-    } catch {
-      // ignore
-    }
-
-    try {
-      const queryParams = new URLSearchParams();
-      queryParams.set('apiKey', bkApiKey.trim());
-      const effectiveOrigin = bkOrigin.trim() || 'https://xeeroo.com';
-      queryParams.set('origin', effectiveOrigin);
-
-      const res = await fetch(`/api/businesskoro/products?${queryParams.toString()}`, {
+      const res = await fetch('/api/businesskoro/products', {
         headers: {
-          'Accept': 'application/json',
-          'x-api-key': bkApiKey.trim(),
-          'x-origin': effectiveOrigin,
+          Accept: 'application/json',
         },
       });
       const rawText = await res.text();
@@ -228,7 +269,6 @@ export const ProductImportTab: React.FC = () => {
 
       const formatted = rawList.map((item: any, idx: number) => {
         const suggested = Number(item.suggestedPrice) || 1200;
-        // Default margin +20%
         const delta = (suggested * bkAdjustmentValue) / 100;
         const initialSellingPrice = Math.round(
           bkAdjustmentDir === 'increase' ? suggested + delta : Math.max(1, suggested - delta)
@@ -262,17 +302,12 @@ export const ProductImportTab: React.FC = () => {
   };
 
   const handleDirectSyncBkProducts = async () => {
-    if (!bkApiKey.trim()) {
-      setBkError('Business Koro API key is required. Please paste your x-api-key.');
-      return;
-    }
     setIsDirectSyncing(true);
     setBkError(null);
     try {
-      localStorage.setItem('bk_api_key', bkApiKey.trim());
-      const res = await syncBusinessKoroProducts(bkApiKey.trim(), bkTargetCategory);
-      if (res.success && res.count > 0) {
-        addToast(`Successfully synced and updated ${res.count} products in Firestore catalog!`, 'success');
+      const res = await syncBusinessKoroProducts(undefined, bkTargetCategory);
+      if (res.success) {
+        addToast(res.message, 'success');
       }
     } catch (err: any) {
       setBkError(err.message || 'Direct sync failed.');
@@ -342,21 +377,21 @@ export const ProductImportTab: React.FC = () => {
         description: p.description,
         price: p.sellingPrice || p.suggestedPrice,
         suggestedPrice: p.suggestedPrice,
-        stockQuantity: p.inStock ? 45 : 0,
+        stockQuantity: p.inStock ? bkSyncConfig.restockDefaultQty : 0,
         inStock: p.inStock,
         variants: p.variants || [],
         sku,
         categoryId: bkTargetCategory,
         images: p.images,
         isPublished: true,
-        rating: 4.9,
-        reviewsCount: Math.floor(15 + Math.random() * 30),
+        rating: 0,
+        reviewsCount: 0,
         brand: 'Business Koro',
-        features: [
-          'Supplied via Business Koro API',
-          `Base suggested price: ${formatBDT(p.suggestedPrice)}`,
-          `Reseller markup profit: ${formatBDT(p.sellingPrice - p.suggestedPrice)}`,
-        ],
+        features: [],
+        businessKoroId: p.id,
+        externalSource: 'businesskoro',
+        stockSyncMatchBy: 'id',
+        stockSyncedAt: new Date().toISOString(),
       };
 
       const ok = addProduct(newProduct);
@@ -444,7 +479,7 @@ export const ProductImportTab: React.FC = () => {
       rating: 4.9,
       reviewsCount: 16,
       brand: scrapedProduct.brand || 'XEEROO Global',
-      features: ['Imported Web Catalog', 'Official Hardware Specs', 'XEEROO Warranty Covered'],
+      features: [],
     };
 
     if (addProduct(newProduct)) {
@@ -629,7 +664,7 @@ export const ProductImportTab: React.FC = () => {
         rating: 4.8,
         reviewsCount: 14,
         brand: p.brand || 'XEEROO Global',
-        features: ['Global Hardware Spec', 'Authentic Warranty', 'API Catalog Ingested'],
+        features: [],
       };
 
       if (addProduct(newProduct)) {
@@ -736,7 +771,7 @@ export const ProductImportTab: React.FC = () => {
       {/* MODE 0: Business Koro API (Dropshipping) */}
       {activeImportMode === 'businesskoro' && (
         <div className="space-y-6">
-          {/* Business Koro API Connect Card */}
+          {/* Business Koro API Connect Card (Server-Side Secret Proxy) */}
           <div className="bg-white p-6 rounded-2xl border border-emerald-200/80 shadow-xs space-y-5">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-gray-100">
               <div className="flex items-center gap-3">
@@ -744,66 +779,53 @@ export const ProductImportTab: React.FC = () => {
                   BK
                 </div>
                 <div>
-                  <h3 className="text-sm font-bold text-gray-900 flex items-center gap-2">
+                  <h3 className="text-sm font-bold text-gray-900 flex flex-wrap items-center gap-2">
                     <span>Business Koro Storefront API Integration</span>
-                    <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 font-mono border border-emerald-200">
-                      https://api.businesskoro.com/api/v1/storefront
+                    <span className="text-[10px] px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 font-mono border border-emerald-200">
+                      Server-Side Proxy
                     </span>
                   </h3>
                   <p className="text-xs text-gray-500 mt-0.5">
-                    Import products directly into your database from your Business Koro account with customized margins.
+                    Import products with custom margins and keep matching products automatically stock-synced.
                   </p>
                 </div>
+              </div>
+              <div
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border ${
+                  bkServerConfigured
+                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                    : 'bg-amber-50 text-amber-800 border-amber-200'
+                }`}
+              >
+                {bkServerConfigured ? (
+                  <>
+                    <ShieldCheck className="w-3.5 h-3.5" />
+                    <span>Server Key Connected</span>
+                  </>
+                ) : (
+                  <>
+                    <ShieldAlert className="w-3.5 h-3.5" />
+                    <span>
+                      {bkServerConfigured === null ? 'Checking...' : 'BUSINESSKORO_API_KEY Missing'}
+                    </span>
+                  </>
+                )}
               </div>
             </div>
 
-            <form onSubmit={handleFetchBkProducts} className="space-y-4">
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                {/* API Key */}
+            {bkServerConfigured === false && (
+              <div className="p-3.5 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-900 flex items-start gap-2.5">
+                <ShieldAlert className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
                 <div>
-                  <label className="block text-xs font-bold text-gray-700 mb-1.5">
-                    Business Koro API Key (x-api-key) *
-                  </label>
-                  <div className="relative">
-                    <input
-                      type={bkShowKey ? 'text' : 'password'}
-                      required
-                      value={bkApiKey}
-                      onChange={e => setBkApiKey(e.target.value)}
-                      placeholder="Paste your Business Koro API Key..."
-                      className="w-full pr-16 pl-3.5 py-2.5 text-xs rounded-xl border border-gray-300 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-600 text-gray-900 bg-white font-mono"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setBkShowKey(!bkShowKey)}
-                      className="absolute right-2 top-2 px-2 py-1 text-[11px] font-semibold text-gray-500 hover:text-gray-800 cursor-pointer"
-                    >
-                      {bkShowKey ? 'Hide' : 'Show'}
-                    </button>
-                  </div>
-                  <p className="text-[11px] text-gray-400 mt-1">
-                    Sent as <code className="text-emerald-700 font-mono">x-api-key</code> header with every request.
-                  </p>
-                </div>
-
-                {/* Optional Origin / Domain */}
-                <div>
-                  <label className="block text-xs font-bold text-gray-700 mb-1.5">
-                    Domain / Origin Header (Optional)
-                  </label>
-                  <input
-                    type="text"
-                    value={bkOrigin}
-                    onChange={e => setBkOrigin(e.target.value)}
-                    placeholder="https://xeeroo.com (defaults to xeeroo.com if left empty)"
-                    className="w-full px-3.5 py-2.5 text-xs rounded-xl border border-gray-300 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-600 text-gray-900 bg-white font-mono"
-                  />
-                  <p className="text-[11px] text-gray-400 mt-1">
-                    Default: <span className="font-mono text-emerald-700">https://xeeroo.com</span> (authorized domain).
+                  <div className="font-bold">Configure BUSINESSKORO_API_KEY in AI Studio Secrets</div>
+                  <p className="text-[11px] mt-0.5">
+                    For security (and as required by BusinessKoro), the API key must be stored strictly server-side in environment secrets — never inside browser code or localStorage.
                   </p>
                 </div>
               </div>
+            )}
 
+            <form onSubmit={handleFetchBkProducts} className="space-y-4">
               {bkError && (
                 <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl flex items-center gap-2 text-xs text-rose-700">
                   <AlertCircle className="w-4 h-4 shrink-0 text-rose-600" />
@@ -811,36 +833,36 @@ export const ProductImportTab: React.FC = () => {
                 </div>
               )}
 
-              <div className="flex items-center justify-between pt-1">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
                 <span className="text-xs text-gray-500">
                   {bkProducts.length > 0
                     ? `Total Products Loaded: ${bkProducts.length}`
-                    : 'Enter API Key to fetch products'}
+                    : 'Fetch catalog for price review, or run direct sync (existing products keep custom prices & images)'}
                 </span>
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
                     onClick={handleDirectSyncBkProducts}
-                    disabled={isDirectSyncing || isLoadingBk || !bkApiKey.trim()}
+                    disabled={isDirectSyncing || isLoadingBk || bkServerConfigured === false}
                     className="inline-flex items-center gap-2 px-4 py-2.5 bg-slate-900 hover:bg-slate-800 text-white font-bold rounded-xl text-xs border border-slate-700 shadow-sm transition-all cursor-pointer disabled:opacity-50"
-                    title="Directly fetch and update all products into Firestore Database"
+                    title="Import new products and update stock for existing matching products"
                   >
                     {isDirectSyncing ? (
                       <>
                         <Loader2 className="w-4 h-4 animate-spin text-emerald-400" />
-                        <span>Syncing to Firestore...</span>
+                        <span>Syncing...</span>
                       </>
                     ) : (
                       <>
                         <RefreshCw className="w-4 h-4 text-emerald-400" />
-                        <span>Sync/Import Products</span>
+                        <span>Import New & Sync</span>
                       </>
                     )}
                   </button>
 
                   <button
                     type="submit"
-                    disabled={isLoadingBk || isDirectSyncing}
+                    disabled={isLoadingBk || isDirectSyncing || bkServerConfigured === false}
                     className="inline-flex items-center gap-2 px-5 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-xl text-xs shadow-sm transition-all cursor-pointer disabled:opacity-60"
                   >
                     {isLoadingBk ? (
@@ -858,6 +880,213 @@ export const ProductImportTab: React.FC = () => {
                 </div>
               </div>
             </form>
+          </div>
+
+          {/* Automatic Stock Sync (Matching Products Only) Panel */}
+          <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-xs space-y-5">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-gray-100">
+              <div className="flex items-start gap-3">
+                <div className="w-10 h-10 rounded-xl bg-slate-900 text-emerald-400 flex items-center justify-center shrink-0">
+                  <Activity className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-bold text-gray-900">
+                    Auto Stock Sync (Matching Products Only)
+                  </h3>
+                  <p className="text-xs text-gray-500 mt-0.5">
+                    Matches your website products by <span className="font-mono font-semibold text-gray-700">BusinessKoro ID</span> → <span className="font-mono font-semibold text-gray-700">SKU</span> → <span className="font-mono font-semibold text-gray-700">Exact Title</span> and updates only stock status & variant availability. Prices, images, and descriptions stay untouched.
+                  </p>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={handleRunBkStockSyncNow}
+                disabled={isStockSyncing || bkServerConfigured === false}
+                className="inline-flex items-center justify-center gap-2 px-4 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-xl shadow-xs transition-colors cursor-pointer disabled:opacity-50 shrink-0"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${isStockSyncing ? 'animate-spin' : ''}`} />
+                <span>{isStockSyncing ? 'Syncing Stock...' : 'Sync Matching Stock Now'}</span>
+              </button>
+            </div>
+
+            {/* Settings Grid */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+              <label className="flex items-center justify-between gap-3 p-3.5 rounded-xl border border-gray-200 bg-gray-50/70 cursor-pointer">
+                <div>
+                  <span className="text-xs font-bold text-gray-800 block">Auto Sync</span>
+                  <span className="text-[11px] text-gray-500">Background server worker</span>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={bkSyncConfig.autoStockSyncEnabled}
+                  disabled={isSavingBkConfig}
+                  onChange={(e) =>
+                    handleSaveBkSyncConfig({ autoStockSyncEnabled: e.target.checked })
+                  }
+                  className="w-4 h-4 accent-emerald-600 cursor-pointer"
+                />
+              </label>
+
+              <div className="p-3.5 rounded-xl border border-gray-200 bg-gray-50/70">
+                <label className="text-xs font-bold text-gray-800 flex items-center gap-1.5 mb-1">
+                  <Clock className="w-3.5 h-3.5 text-slate-500" />
+                  <span>Sync Interval</span>
+                </label>
+                <select
+                  value={bkSyncConfig.syncIntervalMinutes}
+                  disabled={isSavingBkConfig}
+                  onChange={(e) =>
+                    handleSaveBkSyncConfig({ syncIntervalMinutes: Number(e.target.value) })
+                  }
+                  className="w-full px-2.5 py-1.5 text-xs font-semibold bg-white border border-gray-300 rounded-lg text-gray-800 focus:outline-none focus:border-emerald-600"
+                >
+                  <option value={15}>Every 15 minutes</option>
+                  <option value={30}>Every 30 minutes</option>
+                  <option value={60}>Every 1 hour</option>
+                  <option value={180}>Every 3 hours</option>
+                  <option value={360}>Every 6 hours</option>
+                </select>
+              </div>
+
+              <div className="p-3.5 rounded-xl border border-gray-200 bg-gray-50/70">
+                <label className="text-xs font-bold text-gray-800 block mb-1">
+                  Restock Default Qty
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  max={999}
+                  value={bkSyncConfig.restockDefaultQty}
+                  onChange={(e) =>
+                    setBkSyncConfig((prev) => ({
+                      ...prev,
+                      restockDefaultQty: Math.max(1, Number(e.target.value) || 1),
+                    }))
+                  }
+                  onBlur={() =>
+                    handleSaveBkSyncConfig({ restockDefaultQty: bkSyncConfig.restockDefaultQty })
+                  }
+                  className="w-full px-2.5 py-1.5 text-xs font-mono font-bold bg-white border border-gray-300 rounded-lg text-gray-800 focus:outline-none focus:border-emerald-600"
+                />
+              </div>
+
+              <label className="flex items-center justify-between gap-3 p-3.5 rounded-xl border border-gray-200 bg-gray-50/70 cursor-pointer">
+                <div>
+                  <span className="text-xs font-bold text-gray-800 block">Match Exact Title</span>
+                  <span className="text-[11px] text-gray-500">Fallback if ID/SKU missing</span>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={bkSyncConfig.matchByTitle}
+                  disabled={isSavingBkConfig}
+                  onChange={(e) => handleSaveBkSyncConfig({ matchByTitle: e.target.checked })}
+                  className="w-4 h-4 accent-emerald-600 cursor-pointer"
+                />
+              </label>
+            </div>
+
+            {/* Last Run Stats */}
+            {(bkStockResult || bkSyncConfig.lastSyncAt) && (
+              <div className="space-y-3 pt-2 border-t border-gray-100">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-gray-500">
+                  <span>
+                    Last Sync:{' '}
+                    <strong className="text-gray-800 font-mono">
+                      {new Date(bkStockResult?.syncedAt || bkSyncConfig.lastSyncAt!).toLocaleString()}
+                    </strong>
+                  </span>
+                  {bkSyncConfig.lastError && !bkStockResult?.success && (
+                    <span className="text-rose-600 font-medium">{bkSyncConfig.lastError}</span>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
+                  <div className="p-3 rounded-xl bg-slate-50 border border-slate-200">
+                    <div className="text-[11px] text-slate-500 font-medium">Matched</div>
+                    <div className="text-lg font-black text-slate-900 font-mono">
+                      {bkStockResult?.matchedCount ?? bkSyncConfig.lastMatchedCount ?? 0}
+                    </div>
+                  </div>
+                  <div className="p-3 rounded-xl bg-blue-50 border border-blue-200">
+                    <div className="text-[11px] text-blue-700 font-medium">Updated</div>
+                    <div className="text-lg font-black text-blue-900 font-mono">
+                      {bkStockResult?.updatedCount ?? bkSyncConfig.lastUpdatedCount ?? 0}
+                    </div>
+                  </div>
+                  <div className="p-3 rounded-xl bg-rose-50 border border-rose-200">
+                    <div className="text-[11px] text-rose-700 font-medium">Out of Stock</div>
+                    <div className="text-lg font-black text-rose-900 font-mono">
+                      {bkStockResult?.outOfStockCount ?? bkSyncConfig.lastOutOfStockCount ?? 0}
+                    </div>
+                  </div>
+                  <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200">
+                    <div className="text-[11px] text-emerald-700 font-medium">Restocked</div>
+                    <div className="text-lg font-black text-emerald-900 font-mono">
+                      {bkStockResult?.restockedCount ?? bkSyncConfig.lastRestockedCount ?? 0}
+                    </div>
+                  </div>
+                  <div className="p-3 rounded-xl bg-gray-50 border border-gray-200">
+                    <div className="text-[11px] text-gray-600 font-medium">Unchanged</div>
+                    <div className="text-lg font-black text-gray-800 font-mono">
+                      {bkStockResult?.unchangedCount ?? bkSyncConfig.lastUnchangedCount ?? 0}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Match details table */}
+                {bkStockResult && bkStockResult.matches.length > 0 && (
+                  <div className="border border-gray-200 rounded-xl overflow-hidden">
+                    <div className="overflow-x-auto max-h-64">
+                      <table className="w-full text-left text-xs">
+                        <thead className="bg-gray-50 text-gray-600 border-b border-gray-200 sticky top-0">
+                          <tr>
+                            <th className="px-3 py-2 font-bold">Product</th>
+                            <th className="px-3 py-2 font-bold">Match By</th>
+                            <th className="px-3 py-2 font-bold">Stock</th>
+                            <th className="px-3 py-2 font-bold">Result</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-gray-100">
+                          {bkStockResult.matches.map((m) => (
+                            <tr key={m.productId} className="hover:bg-gray-50/60">
+                              <td className="px-3 py-2 font-medium text-gray-900 max-w-[260px] truncate">
+                                {m.productTitle}
+                              </td>
+                              <td className="px-3 py-2">
+                                <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 font-mono text-[10px] font-bold uppercase">
+                                  {m.matchBy}
+                                </span>
+                              </td>
+                              <td className="px-3 py-2 font-mono text-gray-700">
+                                {m.prevStock} → <strong>{m.newStock}</strong>
+                              </td>
+                              <td className="px-3 py-2">
+                                <span
+                                  className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
+                                    m.status === 'out_of_stock'
+                                      ? 'bg-rose-100 text-rose-800'
+                                      : m.status === 'restocked'
+                                      ? 'bg-emerald-100 text-emerald-800'
+                                      : m.status === 'updated'
+                                      ? 'bg-blue-100 text-blue-800'
+                                      : m.status === 'linked'
+                                      ? 'bg-indigo-100 text-indigo-800'
+                                      : 'bg-gray-100 text-gray-600'
+                                  }`}
+                                >
+                                  {m.status.replace('_', ' ')}
+                                </span>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
           {/* Price Adjustment & Margin Controls */}

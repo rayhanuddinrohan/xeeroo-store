@@ -573,11 +573,11 @@ export const FacebookIntegrationTab: React.FC = () => {
                 type="text"
                 value={config.customPrefix || ''}
                 onChange={(e) => setConfig({ ...config, customPrefix: e.target.value })}
-                placeholder="🔥 NEW ARRIVAL AT XEEROO!"
+                placeholder="ঐচ্ছিক হেডলাইন (খালি রাখলে দেখাবে না)"
                 className="w-full px-3.5 py-2.5 text-xs bg-gray-50 border border-gray-200 rounded-xl focus:ring-2 focus:ring-blue-500 focus:bg-white focus:outline-none text-gray-900 transition-all font-semibold"
               />
               <p className="text-[11px] text-gray-500 mt-1">
-                প্রতিটি পোস্টের শীর্ষে এই আকর্ষণীয় হেডলাইনটি প্রদর্শিত হবে।
+                খালি রাখলে সরাসরি প্রোডাক্টের নাম দিয়ে পরিষ্কার পোস্ট শুরু হবে।
               </p>
             </div>
 
@@ -590,11 +590,11 @@ export const FacebookIntegrationTab: React.FC = () => {
                 type="text"
                 value={config.customHashtags || ''}
                 onChange={(e) => setConfig({ ...config, customHashtags: e.target.value })}
-                placeholder="#XEEROO #OnlineShopping #Bangladesh #Tech"
+                placeholder="#XEEROO"
                 className="w-full px-3.5 py-2.5 text-xs bg-gray-50 border border-gray-200 rounded-xl focus:ring-2 focus:ring-blue-500 focus:bg-white focus:outline-none text-blue-700 font-mono transition-all"
               />
               <p className="text-[11px] text-gray-500 mt-1">
-                রিচ এবং সার্চ দৃশ্যমানতা বৃদ্ধির জন্য স্পেস দিয়ে হ্যাশট্যাগ লিখুন।
+                খালি রাখলে কোনো হ্যাশট্যাগ যাবে না; চাইলে স্পেস দিয়ে লিখুন।
               </p>
             </div>
 

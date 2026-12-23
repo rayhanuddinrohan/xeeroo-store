@@ -100,13 +100,6 @@ export const OrderManagementTab: React.FC = () => {
 
   const handleSubmitToBusinessKoro = async (e: React.FormEvent) => {
     e.preventDefault();
-    const apiKey = localStorage.getItem('bk_api_key') || '';
-    const origin = localStorage.getItem('bk_origin') || '';
-
-    if (!apiKey.trim()) {
-      addToast('Business Koro API Key is missing. Please go to Product Importer tab and enter your x-api-key first.', 'error');
-      return;
-    }
 
     if (!bkProductId.trim()) {
       addToast('Product ID is required.', 'error');
@@ -117,8 +110,6 @@ export const OrderManagementTab: React.FC = () => {
     setBkSubmitResult(null);
 
     const payload = {
-      apiKey: apiKey.trim(),
-      origin: origin.trim(),
       productId: bkProductId.trim(),
       customerName: bkCustomerName.trim(),
       customerPhone: bkCustomerPhone.trim(),
@@ -181,23 +172,13 @@ export const OrderManagementTab: React.FC = () => {
       return;
     }
 
-    const apiKey = localStorage.getItem('bk_api_key') || '';
-    const origin = localStorage.getItem('bk_origin') || '';
-
-    if (!apiKey) {
-      setCheckedStatusError('Business Koro API key not found. Please set your API key in the Product Importer tab.');
-      return;
-    }
-
     setIsCheckingStatus(true);
     setCheckedStatusError(null);
     setCheckedStatusResult(null);
 
     try {
       const q = new URLSearchParams();
-      q.set('apiKey', apiKey.trim());
       q.set('orderId', statusOrderIdInput.trim());
-      if (origin.trim()) q.set('origin', origin.trim());
 
       const res = await fetch(`/api/businesskoro/order-status?${q.toString()}`);
       const rawText = await res.text();

@@ -273,7 +273,7 @@ interface StoreContextType {
   ) => Promise<boolean>;
   deleteProductReview: (productId: string, reviewId: string) => Promise<boolean>;
   syncBusinessKoroProducts: (
-    apiKey: string,
+    apiKey?: string,
     targetCategoryId?: string,
     onProgress?: (synced: number, total: number) => void
   ) => Promise<{ success: boolean; count: number; message: string }>;
@@ -2677,7 +2677,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const syncBusinessKoroProducts = async (
-    apiKey: string,
+    apiKey?: string,
     targetCategoryId: string = categories[0]?.id || 'cat-audio',
     onProgress?: (synced: number, total: number) => void
   ): Promise<{ success: boolean; count: number; message: string }> => {

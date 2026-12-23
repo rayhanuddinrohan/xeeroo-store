@@ -36,8 +36,8 @@ export const DEFAULT_FACEBOOK_CONFIG: FacebookConfig = {
   autoPostCycleMode: 'continuous',
   onlyUnpostedProducts: false,
   repostCooldownDays: 0,
-  customPrefix: '🔥 NEW ARRIVAL AT XEEROO!',
-  customHashtags: '#XEEROO #OnlineShopping #Bangladesh #EcommerceBD #Gadgets #Tech',
+  customPrefix: '',
+  customHashtags: '#XEEROO',
   includePrice: true,
   includeLink: true,
   pageName: 'X E E R O O',
@@ -87,6 +87,12 @@ export const getStoredFacebookConfig = (): FacebookConfig => {
               ? parsed.repostCooldownDays
               : 3
             : 0,
+        customPrefix:
+          parsed.customPrefix === '🔥 NEW ARRIVAL AT XEEROO!' ? '' : (parsed.customPrefix ?? ''),
+        customHashtags:
+          parsed.customHashtags === '#XEEROO #OnlineShopping #Bangladesh #EcommerceBD #Gadgets #Tech'
+            ? '#XEEROO'
+            : (parsed.customHashtags ?? '#XEEROO'),
       };
     }
   } catch (e) {
@@ -113,14 +119,39 @@ export const saveStoredFacebookConfig = (config: FacebookConfig): void => {
   }
 };
 
+const LEGACY_PREFIX_DEFAULT = '🔥 NEW ARRIVAL AT XEEROO!';
+const LEGACY_HASHTAGS_DEFAULT = '#XEEROO #OnlineShopping #Bangladesh #EcommerceBD #Gadgets #Tech';
+
 /**
- * Format product into a rich, high-converting Facebook Page post caption
- * Template rules per store owner:
- * - Brand removed
- * - Stock removed
- * - Description removed (only Key Features kept)
- * - WhatsApp number: +8801570243005
- * - Canonical, accessible public product URL
+ * Strips boilerplate/dummy/supplier-internal feature strings so public Facebook posts
+ * only show genuine product specifications.
+ */
+export const filterRealProductFeatures = (features?: string[]): string[] => {
+  if (!Array.isArray(features) || features.length === 0) return [];
+  const dummyPatterns = [
+    /business\s*koro/i,
+    /supplied via/i,
+    /base suggested price/i,
+    /reseller markup/i,
+    /markup profit/i,
+    /api catalog/i,
+    /imported web catalog/i,
+    /official hardware specs/i,
+    /global hardware spec/i,
+    /original manufacturer quality/i,
+    /fast delivery across bangladesh/i,
+    /xeeroo warranty covered/i,
+    /authentic warranty/i,
+    /verified supplier/i,
+  ];
+
+  return features
+    .map((f) => String(f || '').replace(/^[•\-\*]\s*/, '').trim())
+    .filter((f) => f.length > 0 && !dummyPatterns.some((re) => re.test(f)));
+};
+
+/**
+ * Format product into a clean, minimal Facebook Page post caption without dummy clutter.
  */
 export const formatProductCaption = (
   product: Product,
@@ -128,62 +159,59 @@ export const formatProductCaption = (
   storeBaseUrl?: string,
   explicitProductUrl?: string
 ): string => {
-  const prefix = config.customPrefix || '🔥 NEW ARRIVAL AT XEEROO!';
-  const hashtags = config.customHashtags || '#XEEROO #OnlineShopping #Bangladesh #Gadgets #Tech';
+  const rawPrefix = (config.customPrefix || '').trim();
+  const prefix = rawPrefix === LEGACY_PREFIX_DEFAULT ? '' : rawPrefix;
+
+  const rawHashtags = config.customHashtags;
+  const hashtags =
+    rawHashtags === undefined
+      ? '#XEEROO'
+      : rawHashtags.trim() === LEGACY_HASHTAGS_DEFAULT
+      ? '#XEEROO'
+      : rawHashtags.trim();
+
   const includePrice = config.includePrice ?? true;
   const includeLink = config.includeLink ?? true;
 
-  // Resolve canonical, publicly accessible store base URL (origin only)
   const baseDomain = resolveCanonicalStoreDomain(config.websiteUrl || storeBaseUrl);
   const productUrl = (explicitProductUrl || '').trim() || getProductShortUrl(product, baseDomain);
 
   const lines: string[] = [];
 
-  // 1. Header prefix
   if (prefix) {
     lines.push(prefix);
-    lines.push('━━━━━━━━━━━━━━━━━━━━');
-  }
-
-  // 2. Product Title (Brand removed)
-  lines.push(`📦 ${product.title}`);
-
-  // 3. Price (Stock removed)
-  if (includePrice) {
-    lines.push(`💰 Price: ${formatBDT(product.price)}`);
-  }
-
-  // 4. Key Features Only (Description removed)
-  if (product.features && product.features.length > 0) {
     lines.push('');
-    lines.push('✨ Key Features:');
-    product.features.slice(0, 6).forEach(f => {
-      const trimmed = f.replace(/^[•\-\*]\s*/, '').trim();
-      if (trimmed) {
-        lines.push(` • ${trimmed}`);
-      }
+  }
+
+  lines.push(product.title.trim());
+
+  if (includePrice) {
+    lines.push(`মূল্য: ${formatBDT(product.price)}`);
+  }
+
+  const realFeatures = filterRealProductFeatures(product.features);
+  if (realFeatures.length > 0) {
+    lines.push('');
+    realFeatures.slice(0, 5).forEach((f) => {
+      lines.push(`• ${f}`);
     });
   }
 
-  // 5. Direct Order Call to Action
-  lines.push('');
-  lines.push('━━━━━━━━━━━━━━━━━━━━');
   if (includeLink) {
-    lines.push('🛒 সরাসরি ওয়েবসাইট থেকে অর্ডার করুন:');
-    lines.push(`👉 ${productUrl}`);
     lines.push('');
+    lines.push(`অর্ডার করুন: ${productUrl}`);
   }
 
+  lines.push('');
   if (product.requireFullPayment) {
-    lines.push('💳 প্রিপেইড অর্ডার: ওয়েবসাইট থেকে অগ্রিম ফুল পেমেন্ট করে অর্ডার কনফার্ম করতে হবে।');
+    lines.push('প্রিপেইড অর্ডার: ওয়েবসাইট থেকে অগ্রিম ফুল পেমেন্ট করে অর্ডার কনফার্ম করতে হবে।');
   } else {
-    lines.push('🚚 সারা বাংলাদেশে ক্যাশ অন ডেলিভারি (Cash on Delivery) সুবিধা!');
+    lines.push('সারা বাংলাদেশে ক্যাশ অন ডেলিভারি সুবিধা।');
   }
-  lines.push('📞 Hotline / WhatsApp: +8801570243005');
-  lines.push('━━━━━━━━━━━━━━━━━━━━');
+  lines.push('WhatsApp: +8801570243005');
 
-  // 6. Hashtags
   if (hashtags) {
+    lines.push('');
     lines.push(hashtags);
   }
 

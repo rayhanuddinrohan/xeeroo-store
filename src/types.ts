@@ -169,6 +169,53 @@ export interface Product {
   facebookPostId?: string;
   facebookPostedAt?: string;
   facebookPostUrl?: string;
+  businessKoroId?: string;
+  externalSource?: 'businesskoro';
+  stockSyncedAt?: string;
+  stockSyncMatchBy?: 'id' | 'sku' | 'title';
+}
+
+export interface BusinessKoroSyncConfig {
+  autoStockSyncEnabled: boolean;
+  syncIntervalMinutes: number;
+  restockDefaultQty: number;
+  matchByTitle: boolean;
+  lastSyncAt?: string;
+  lockUntil?: string;
+  lastMatchedCount?: number;
+  lastUpdatedCount?: number;
+  lastOutOfStockCount?: number;
+  lastRestockedCount?: number;
+  lastUnchangedCount?: number;
+  lastError?: string;
+  updatedAt?: string;
+}
+
+export interface BusinessKoroMatchSummary {
+  productId: string;
+  productTitle: string;
+  bkId: string;
+  bkName: string;
+  matchBy: 'id' | 'sku' | 'title';
+  prevStock: number;
+  newStock: number;
+  prevInStock: boolean;
+  newInStock: boolean;
+  status: 'out_of_stock' | 'restocked' | 'updated' | 'linked' | 'unchanged';
+}
+
+export interface BusinessKoroStockSyncResult {
+  success: boolean;
+  totalBkProducts: number;
+  matchedCount: number;
+  updatedCount: number;
+  outOfStockCount: number;
+  restockedCount: number;
+  unchangedCount: number;
+  syncedAt: string;
+  matches: BusinessKoroMatchSummary[];
+  message?: string;
+  error?: string;
 }
 
 export interface ShippingAddress {

@@ -3,8 +3,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { Product } from '../types';
-import { saveFirestoreProduct } from '../lib/firebase';
+import { BusinessKoroStockSyncResult, Product } from '../types';
+import { fetchFirestoreProducts, saveFirestoreProduct } from '../lib/firebase';
+import { doc, setDoc } from 'firebase/firestore';
+import { db } from '../lib/firebase';
 
 export interface BusinessKoroRawProduct {
   id?: string | number;
@@ -24,146 +26,189 @@ export interface BusinessKoroRawProduct {
   [key: string]: any;
 }
 
+export interface BusinessKoroServerStatus {
+  configured: boolean;
+  source: 'server_env' | 'none';
+}
+
 export interface ImportSyncResult {
   success: boolean;
   count: number;
+  createdCount?: number;
+  updatedStockCount?: number;
+  unchangedCount?: number;
   products: Product[];
   message: string;
   error?: string;
 }
 
 /**
- * Fetch products from BusinessKoro External API:
- * Base URL: https://api.businesskoro.com/api/v1/storefront
- * Endpoint: GET /products
- * Headers: x-api-key: YOUR_API_KEY
+ * Check whether BUSINESSKORO_API_KEY is configured in server environment secrets.
+ * Never returns the API key value itself.
  */
-export const fetchBusinessKoroProducts = async (
-  apiKey: string,
-  origin: string = 'https://xeeroo.com'
-): Promise<BusinessKoroRawProduct[]> => {
-  const cleanKey = apiKey.trim();
-  if (!cleanKey) {
-    throw new Error('API key is required. Please provide a valid BusinessKoro x-api-key.');
-  }
-
-  // 1. First attempt: Server-side proxy route (adds required domain headers: Origin, Referer, x-domain)
+export const fetchBusinessKoroServerStatus = async (): Promise<BusinessKoroServerStatus> => {
   try {
-    const query = new URLSearchParams({
-      apiKey: cleanKey,
-      origin: origin.trim() || 'https://xeeroo.com',
+    const res = await fetch('/api/businesskoro/status', {
+      headers: { Accept: 'application/json' },
     });
-
-    const proxyRes = await fetch(`/api/businesskoro/products?${query.toString()}`, {
-      headers: {
-        'Accept': 'application/json',
-        'x-api-key': cleanKey,
-        'x-origin': origin.trim() || 'https://xeeroo.com',
-      },
-    });
-
-    const text = await proxyRes.text();
-    let json: any = null;
-    try {
-      json = JSON.parse(text);
-    } catch {
-      throw new Error('Non-JSON response received from BusinessKoro API.');
-    }
-
-    if (!proxyRes.ok || json.error) {
-      throw new Error(json.error || json.message || `HTTP ${proxyRes.status}: Failed to fetch products from BusinessKoro.`);
-    }
-
-    const list = Array.isArray(json.products)
-      ? json.products
-      : Array.isArray(json.data)
-      ? json.data
-      : Array.isArray(json.data?.products)
-      ? json.data.products
-      : Array.isArray(json)
-      ? json
-      : [];
-
-    return list;
-  } catch (proxyErr: any) {
-    console.warn('Proxy fetch to BusinessKoro failed, attempting direct fetch...', proxyErr);
-
-    // 2. Second attempt: Direct fetch to external API with CORS
-    try {
-      const directRes = await fetch('https://api.businesskoro.com/api/v1/storefront/products', {
-        method: 'GET',
-        headers: {
-          'x-api-key': cleanKey,
-          'Accept': 'application/json',
-        },
-      });
-
-      if (directRes.ok) {
-        const data = await directRes.json();
-        const list = Array.isArray(data.products)
-          ? data.products
-          : Array.isArray(data.data)
-          ? data.data
-          : Array.isArray(data.data?.products)
-          ? data.data.products
-          : Array.isArray(data)
-          ? data
-          : [];
-        if (Array.isArray(list) && list.length > 0) {
-          return list;
-        }
-      } else {
-        const errData = await directRes.json().catch(() => ({}));
-        throw new Error(errData.message || errData.error || `Authentication failed (${directRes.status}).`);
-      }
-    } catch {
-      // Re-throw the original proxy error which contains the detailed message
-    }
-
-    throw new Error(proxyErr.message || 'Could not connect to BusinessKoro API. Please verify your x-api-key and internet connection.');
+    if (!res.ok) return { configured: false, source: 'none' };
+    const data = await res.json();
+    return {
+      configured: Boolean(data?.configured),
+      source: data?.source === 'server_env' ? 'server_env' : 'none',
+    };
+  } catch {
+    return { configured: false, source: 'none' };
   }
 };
 
 /**
- * Map raw BusinessKoro product to our Firestore Product schema
+ * Trigger server-side matching-only stock sync (BusinessKoro -> Firestore).
+ * Updates ONLY stock availability / quantities for matching website products.
+ */
+export const triggerBusinessKoroStockSync = async (options?: {
+  restockDefaultQty?: number;
+  matchByTitle?: boolean;
+}): Promise<BusinessKoroStockSyncResult> => {
+  const res = await fetch('/api/businesskoro/sync-stock', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    },
+    body: JSON.stringify({
+      ...(typeof options?.restockDefaultQty === 'number'
+        ? { restockDefaultQty: options.restockDefaultQty }
+        : {}),
+      ...(typeof options?.matchByTitle === 'boolean'
+        ? { matchByTitle: options.matchByTitle }
+        : {}),
+    }),
+  });
+
+  const text = await res.text();
+  let json: any = null;
+  try {
+    json = JSON.parse(text);
+  } catch {
+    throw new Error('Non-JSON response received from stock sync endpoint.');
+  }
+
+  if (!res.ok || !json?.success) {
+    throw new Error(
+      json?.error || json?.message || `HTTP ${res.status}: Failed to sync matching stock.`
+    );
+  }
+
+  return json as BusinessKoroStockSyncResult;
+};
+
+/**
+ * Fetch products from BusinessKoro strictly through the server-side proxy (/api/businesskoro/products).
+ * Direct browser calls are intentionally disallowed so API keys stay strictly server-side.
+ */
+export const fetchBusinessKoroProducts = async (
+  apiKey?: string,
+  origin?: string
+): Promise<BusinessKoroRawProduct[]> => {
+  const query = new URLSearchParams();
+  const cleanOrigin = (origin || '').trim();
+  if (cleanOrigin) {
+    query.set('origin', cleanOrigin);
+  }
+
+  const headers: Record<string, string> = {
+    Accept: 'application/json',
+  };
+  const cleanKey = (apiKey || '').trim();
+  if (cleanKey) {
+    headers['x-api-key'] = cleanKey;
+  }
+  if (cleanOrigin) {
+    headers['x-origin'] = cleanOrigin;
+  }
+
+  const url = query.toString()
+    ? `/api/businesskoro/products?${query.toString()}`
+    : '/api/businesskoro/products';
+
+  const proxyRes = await fetch(url, { headers });
+  const text = await proxyRes.text();
+  let json: any = null;
+  try {
+    json = JSON.parse(text);
+  } catch {
+    throw new Error('Non-JSON response received from BusinessKoro API proxy.');
+  }
+
+  if (!proxyRes.ok || json?.error) {
+    throw new Error(
+      json?.error ||
+        json?.message ||
+        `HTTP ${proxyRes.status}: Failed to fetch products from BusinessKoro.`
+    );
+  }
+
+  const list = Array.isArray(json.products)
+    ? json.products
+    : Array.isArray(json.data)
+    ? json.data
+    : Array.isArray(json.data?.products)
+    ? json.data.products
+    : Array.isArray(json)
+    ? json
+    : [];
+
+  return list;
+};
+
+/**
+ * Map raw BusinessKoro product to our Firestore Product schema.
+ * Intentionally omits wholesale costPrice so it is never exposed on the public storefront.
  */
 export const mapBusinessKoroToStoreProduct = (
   raw: BusinessKoroRawProduct,
   defaultCategoryId: string = 'cat-audio'
 ): Product => {
-  const rawId = String(raw.id || raw._id || `bk-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
+  const rawId = String(
+    raw.id || raw._id || `bk-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+  ).trim();
   const title = String(raw.name || raw.title || 'BusinessKoro Product').trim();
-  const slug = title
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '') || `prod-${rawId}`;
+  const slug =
+    title
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '') || `prod-${rawId}`;
 
-  const description = String(raw.description || 'Authentic tech product sourced via BusinessKoro.').trim();
+  const description = String(
+    raw.description || 'Authentic product sourced via BusinessKoro.'
+  ).trim();
 
-  // Price mapping: suggestedPrice as price
+  // Price mapping: suggestedPrice as initial selling price
   const suggestedPrice = Number(raw.suggestedPrice) || Number(raw.price) || 990;
   const sellingPrice = Math.round(suggestedPrice);
 
   // In-stock mapping
   const inStock = raw.inStock !== false;
-  const stockQuantity = typeof raw.stock === 'number' ? raw.stock : inStock ? 50 : 0;
+  const stockQuantity = typeof raw.stock === 'number' ? raw.stock : inStock ? 20 : 0;
 
   // Images mapping
   const images: string[] = [];
   if (Array.isArray(raw.images)) {
-    raw.images.forEach(img => {
+    raw.images.forEach((img) => {
       if (typeof img === 'string' && img.trim().startsWith('http')) {
         images.push(img.trim());
       }
     });
   }
   if (images.length === 0) {
-    images.push('https://images.unsplash.com/photo-1505740420928-5e560c06d30e?auto=format&fit=crop&w=800&q=80');
+    images.push(
+      'https://images.unsplash.com/photo-1505740420928-5e560c06d30e?auto=format&fit=crop&w=800&q=80'
+    );
   }
 
   // Variants mapping
   const variants = Array.isArray(raw.variants) ? raw.variants : [];
-
   const nowIso = new Date().toISOString();
 
   return {
@@ -185,22 +230,24 @@ export const mapBusinessKoroToStoreProduct = (
     createdAt: nowIso,
     updatedAt: nowIso,
     updatedBy: 'businesskoro_api_sync',
-    rating: 5,
+    rating: 0,
     reviewsCount: 0,
     brand: String(raw.brand || 'BusinessKoro').trim(),
-    features: [
-      'Official BusinessKoro Verified Supplier',
-      'Original Manufacturer Quality',
-      'Fast Delivery across Bangladesh',
-    ],
+    features: [],
+    businessKoroId: rawId,
+    externalSource: 'businesskoro',
+    stockSyncMatchBy: 'id',
+    stockSyncedAt: nowIso,
   };
 };
 
 /**
- * Fetch and sync all products directly to Firestore database
+ * Import new products from BusinessKoro while preserving existing website products:
+ * - For already-existing matching products: updates ONLY stock fields (never overwrites custom price, title, images, description, or Facebook post history).
+ * - For brand-new products: creates a full Firestore product doc with businessKoroId attached for future auto stock sync.
  */
 export const syncBusinessKoroProductsToFirestore = async (
-  apiKey: string,
+  apiKey?: string,
   targetCategoryId: string = 'cat-audio',
   onProgress?: (synced: number, total: number) => void
 ): Promise<ImportSyncResult> => {
@@ -209,29 +256,95 @@ export const syncBusinessKoroProductsToFirestore = async (
     return {
       success: true,
       count: 0,
+      createdCount: 0,
+      updatedStockCount: 0,
+      unchangedCount: 0,
       products: [],
-      message: 'Connected to BusinessKoro API successfully, but no products were returned in the feed.',
+      message:
+        'Connected to BusinessKoro API successfully, but no products were returned in the feed.',
     };
   }
 
+  const existingProducts = await fetchFirestoreProducts();
+  const existingByBkId = new Map<string, Product>();
+  const existingById = new Map<string, Product>();
+  const existingBySku = new Map<string, Product>();
+
+  for (const p of existingProducts) {
+    existingById.set(p.id, p);
+    if (p.businessKoroId) existingByBkId.set(p.businessKoroId.trim(), p);
+    if (p.sku) existingBySku.set(p.sku.trim().toUpperCase(), p);
+  }
+
   const mappedProducts: Product[] = [];
-  let savedCount = 0;
+  let createdCount = 0;
+  let updatedStockCount = 0;
+  let unchangedCount = 0;
+  const nowIso = new Date().toISOString();
 
   for (let i = 0; i < rawProducts.length; i++) {
     const raw = rawProducts[i];
-    const product = mapBusinessKoroToStoreProduct(raw, targetCategoryId);
-    mappedProducts.push(product);
+    const mapped = mapBusinessKoroToStoreProduct(raw, targetCategoryId);
+    mappedProducts.push(mapped);
 
-    // Save directly to Firestore Products collection
-    await saveFirestoreProduct(product);
-    savedCount++;
-    onProgress?.(savedCount, rawProducts.length);
+    const bkId = mapped.businessKoroId || '';
+    const existing =
+      (bkId && existingByBkId.get(bkId)) ||
+      existingById.get(mapped.id) ||
+      (mapped.sku && existingBySku.get(mapped.sku.toUpperCase()));
+
+    if (existing) {
+      const bkInStock = raw.inStock !== false;
+      const prevStock = Number(existing.stockQuantity) || 0;
+      const prevInStock =
+        existing.inStock !== undefined ? Boolean(existing.inStock) : prevStock > 0;
+      const nextStock = !bkInStock
+        ? 0
+        : typeof raw.stock === 'number'
+        ? Math.max(0, Math.round(raw.stock))
+        : prevStock > 0
+        ? prevStock
+        : 20;
+
+      const changed =
+        nextStock !== prevStock ||
+        bkInStock !== prevInStock ||
+        existing.businessKoroId !== bkId ||
+        existing.externalSource !== 'businesskoro';
+
+      if (changed) {
+        await setDoc(
+          doc(db, 'products', existing.id),
+          {
+            stockQuantity: nextStock,
+            inStock: bkInStock,
+            businessKoroId: bkId,
+            externalSource: 'businesskoro',
+            stockSyncMatchBy: 'id',
+            stockSyncedAt: nowIso,
+            updatedAt: nowIso,
+          },
+          { merge: true }
+        );
+        updatedStockCount++;
+      } else {
+        unchangedCount++;
+      }
+    } else {
+      await saveFirestoreProduct(mapped);
+      createdCount++;
+    }
+
+    onProgress?.(i + 1, rawProducts.length);
   }
 
   return {
     success: true,
-    count: mappedProducts.length,
+    count: createdCount + updatedStockCount,
+    createdCount,
+    updatedStockCount,
+    unchangedCount,
     products: mappedProducts,
-    message: `Successfully imported and synced ${mappedProducts.length} products to Firestore!`,
+    message: `New imported: ${createdCount}, Existing stock updated: ${updatedStockCount}, Unchanged: ${unchangedCount}.`,
   };
 };

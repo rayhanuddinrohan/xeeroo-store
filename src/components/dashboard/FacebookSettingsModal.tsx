@@ -260,7 +260,7 @@ export const FacebookSettingsModal: React.FC<FacebookSettingsModalProps> = ({
                 type="text"
                 value={config.customPrefix || ''}
                 onChange={(e) => setConfig({ ...config, customPrefix: e.target.value })}
-                placeholder="🔥 NEW ARRIVAL AT XEEROO!"
+                placeholder="Optional headline (leave empty for clean post)"
                 className="w-full px-3 py-2 text-xs bg-gray-50 border border-gray-200 rounded-xl focus:ring-2 focus:ring-blue-500 focus:bg-white focus:outline-none text-gray-900"
               />
             </div>
@@ -272,7 +272,7 @@ export const FacebookSettingsModal: React.FC<FacebookSettingsModalProps> = ({
                 type="text"
                 value={config.customHashtags || ''}
                 onChange={(e) => setConfig({ ...config, customHashtags: e.target.value })}
-                placeholder="#XEEROO #OnlineShopping #Tech"
+                placeholder="#XEEROO"
                 className="w-full px-3 py-2 text-xs bg-gray-50 border border-gray-200 rounded-xl focus:ring-2 focus:ring-blue-500 focus:bg-white focus:outline-none text-blue-700 font-mono"
               />
             </div>

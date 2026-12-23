@@ -504,7 +504,22 @@ function productImporterPlugin(): Plugin {
         }
       });
 
-      // Helper for robust Business Koro requests with origin autofill, locked domain retry, and safe JSON handling
+      // Resolve BusinessKoro API key strictly server-side (env secret preferred; never logged or returned)
+      const resolveBusinessKoroApiKey = (candidate?: string): string => {
+        const envKey = (process.env.BUSINESSKORO_API_KEY || '').trim();
+        if (envKey) return envKey;
+        return (candidate || '').trim();
+      };
+
+      // Normalize string for strict exact title/variant matching
+      const normalizeMatchText = (value: unknown): string =>
+        String(value || '')
+          .toLowerCase()
+          .replace(/[^\p{L}\p{N}\s]+/gu, ' ')
+          .replace(/\s+/g, ' ')
+          .trim();
+
+      // Helper for robust Business Koro requests (works with blank domain lock and retries if domain-locked)
       const executeBusinessKoroRequest = async (
         endpoint: string,
         method: 'GET' | 'POST',
@@ -512,33 +527,36 @@ function productImporterPlugin(): Plugin {
         originHeader: string | undefined,
         bodyPayload?: any
       ) => {
-        // Filter out development preview hosts (run.app, localhost, ais-) and default to xeeroo.com
-        let targetDomain = 'https://xeeroo.com';
-        if (originHeader && originHeader.trim() && originHeader !== 'null') {
-          const raw = originHeader.trim();
-          if (!raw.includes('run.app') && !raw.includes('localhost') && !raw.includes('127.0.0.1') && !raw.includes('ais-')) {
-            targetDomain = raw;
-          }
-        }
+        const cleanRawOrigin = (originHeader || '').trim();
+        const isDevHost =
+          !cleanRawOrigin ||
+          cleanRawOrigin === 'null' ||
+          cleanRawOrigin.includes('run.app') ||
+          cleanRawOrigin.includes('localhost') ||
+          cleanRawOrigin.includes('127.0.0.1') ||
+          cleanRawOrigin.includes('ais-');
 
-        const buildHeaders = (domUrl: string) => {
-          const cleanDomain = domUrl.replace(/^https?:\/\//i, '').replace(/\/.*$/, '');
-          const formattedOrigin = domUrl.startsWith('http') ? domUrl : `https://${cleanDomain}`;
+        const buildHeaders = (domUrl?: string) => {
           const h: Record<string, string> = {
             'x-api-key': apiKey.trim(),
             'Accept': 'application/json',
             'User-Agent': 'XEEROO-Storefront/1.0',
-            'Origin': formattedOrigin,
-            'Referer': formattedOrigin.endsWith('/') ? formattedOrigin : `${formattedOrigin}/`,
-            'x-domain': cleanDomain,
           };
+          if (domUrl && domUrl.trim()) {
+            const cleanDomain = domUrl.replace(/^https?:\/\//i, '').replace(/\/.*$/, '');
+            const formattedOrigin = domUrl.startsWith('http') ? domUrl : `https://${cleanDomain}`;
+            h['Origin'] = formattedOrigin;
+            h['Referer'] = formattedOrigin.endsWith('/') ? formattedOrigin : `${formattedOrigin}/`;
+            h['x-domain'] = cleanDomain;
+          }
           if (bodyPayload) {
             h['Content-Type'] = 'application/json';
           }
           return h;
         };
 
-        let headers = buildHeaders(targetDomain);
+        // First request: omit Origin/x-domain if blank/dev host (compatible with unlocked API keys)
+        let headers = buildHeaders(isDevHost ? undefined : cleanRawOrigin);
         let bkResponse = await fetch(`https://api.businesskoro.com${endpoint}`, {
           method,
           headers,
@@ -582,7 +600,577 @@ function productImporterPlugin(): Plugin {
         return { status: bkResponse.status, data: parsedData };
       };
 
-      // 4. Business Koro API Integration: Product List
+      // Helper to obtain the shared Firestore worker db instance
+      const getServerFirestoreDb = async (workerAppName: string) => {
+        const fs = await import('node:fs');
+        const cfgPath = path.resolve('firebase-applet-config.json');
+        if (!fs.existsSync(cfgPath)) return null;
+
+        const fbAppletCfg = JSON.parse(fs.readFileSync(cfgPath, 'utf-8'));
+        const { initializeApp, getApps } = await import('firebase/app');
+        const firestoreMod = await import('firebase/firestore');
+
+        const existingApp = getApps().find((a) => a.name === workerAppName);
+        const workerApp =
+          existingApp ||
+          initializeApp(
+            {
+              apiKey: fbAppletCfg.apiKey,
+              authDomain: fbAppletCfg.authDomain,
+              projectId: fbAppletCfg.projectId,
+              storageBucket: fbAppletCfg.storageBucket,
+              messagingSenderId: fbAppletCfg.messagingSenderId,
+              appId: fbAppletCfg.appId,
+            },
+            workerAppName
+          );
+
+        return {
+          db: firestoreMod.getFirestore(workerApp, fbAppletCfg.firestoreDatabaseId),
+          firestoreMod,
+        };
+      };
+
+      // Matching-only BusinessKoro -> Firestore stock sync (never overwrites custom price, title, images, or description)
+      const runBusinessKoroStockSyncToFirestore = async (options?: {
+        force?: boolean;
+        restockDefaultQty?: number;
+        matchByTitle?: boolean;
+        apiKeyOverride?: string;
+        originOverride?: string;
+      }) => {
+        const apiKey = resolveBusinessKoroApiKey(options?.apiKeyOverride);
+        if (!apiKey) {
+          return {
+            success: false,
+            error: 'BUSINESSKORO_API_KEY is not configured in server environment secrets.',
+            totalBkProducts: 0,
+            matchedCount: 0,
+            updatedCount: 0,
+            outOfStockCount: 0,
+            restockedCount: 0,
+            unchangedCount: 0,
+            syncedAt: new Date().toISOString(),
+            matches: [],
+          };
+        }
+
+        const serverFs = await getServerFirestoreDb('xeeroo-bk-stock-sync-worker');
+        if (!serverFs) {
+          return {
+            success: false,
+            error: 'Firestore configuration file (firebase-applet-config.json) not found.',
+            totalBkProducts: 0,
+            matchedCount: 0,
+            updatedCount: 0,
+            outOfStockCount: 0,
+            restockedCount: 0,
+            unchangedCount: 0,
+            syncedAt: new Date().toISOString(),
+            matches: [],
+          };
+        }
+
+        const { db: workerDb, firestoreMod } = serverFs;
+        const { doc, setDoc, collection, getDocs, runTransaction } = firestoreMod;
+        const bkSettingsRef = doc(workerDb, 'settings', 'businesskoro');
+        const nowMs = Date.now();
+        const nowIso = new Date(nowMs).toISOString();
+
+        // Atomically acquire short sync lock (and check interval when not forced)
+        const claim = await runTransaction(workerDb, async (tx) => {
+          const snap = await tx.get(bkSettingsRef);
+          const d = snap.exists() ? (snap.data() as Record<string, any>) : {};
+
+          const autoStockSyncEnabled =
+            d.autoStockSyncEnabled !== undefined ? Boolean(d.autoStockSyncEnabled) : true;
+          const syncIntervalMinutes =
+            typeof d.syncIntervalMinutes === 'number' && d.syncIntervalMinutes >= 15
+              ? d.syncIntervalMinutes
+              : 30;
+          const restockDefaultQty =
+            typeof options?.restockDefaultQty === 'number' && options.restockDefaultQty >= 1
+              ? Math.round(options.restockDefaultQty)
+              : typeof d.restockDefaultQty === 'number' && d.restockDefaultQty >= 1
+              ? Math.round(d.restockDefaultQty)
+              : 20;
+          const matchByTitle =
+            options?.matchByTitle !== undefined
+              ? Boolean(options.matchByTitle)
+              : d.matchByTitle !== undefined
+              ? Boolean(d.matchByTitle)
+              : true;
+
+          if (!options?.force && !autoStockSyncEnabled) {
+            return { acquired: false, reason: 'disabled', nextDelayMs: 5 * 60 * 1000 };
+          }
+
+          const lockUntilMs = d.lockUntil ? new Date(d.lockUntil).getTime() : 0;
+          if (lockUntilMs > nowMs) {
+            return {
+              acquired: false,
+              reason: 'locked',
+              nextDelayMs: Math.min(5 * 60 * 1000, Math.max(30 * 1000, lockUntilMs - nowMs)),
+            };
+          }
+
+          if (!options?.force) {
+            const lastSyncMs = d.lastSyncAt ? new Date(d.lastSyncAt).getTime() : 0;
+            const intervalMs = syncIntervalMinutes * 60 * 1000;
+            if (lastSyncMs > 0 && nowMs - lastSyncMs < intervalMs) {
+              return {
+                acquired: false,
+                reason: 'cooldown',
+                nextDelayMs: Math.min(5 * 60 * 1000, intervalMs - (nowMs - lastSyncMs)),
+              };
+            }
+          }
+
+          tx.set(
+            bkSettingsRef,
+            {
+              autoStockSyncEnabled,
+              syncIntervalMinutes,
+              restockDefaultQty,
+              matchByTitle,
+              lockUntil: new Date(nowMs + 2 * 60 * 1000).toISOString(),
+              updatedAt: nowIso,
+            },
+            { merge: true }
+          );
+
+          return {
+            acquired: true,
+            config: {
+              syncIntervalMinutes,
+              restockDefaultQty,
+              matchByTitle,
+            },
+          };
+        });
+
+        if (!claim.acquired || !claim.config) {
+          return {
+            skipped: true,
+            reason: claim.reason,
+            nextDelayMs: claim.nextDelayMs || 5 * 60 * 1000,
+          };
+        }
+
+        try {
+          const bkRes = await executeBusinessKoroRequest(
+            '/api/v1/storefront/products',
+            'GET',
+            apiKey,
+            options?.originOverride
+          );
+
+          if (bkRes.status < 200 || bkRes.status >= 300 || bkRes.data?.error) {
+            const errMsg =
+              bkRes.data?.error ||
+              bkRes.data?.message ||
+              `HTTP ${bkRes.status}: Failed to fetch BusinessKoro products.`;
+            await setDoc(
+              bkSettingsRef,
+              {
+                lockUntil: '',
+                lastError: errMsg,
+                updatedAt: new Date().toISOString(),
+              },
+              { merge: true }
+            );
+            return {
+              success: false,
+              error: errMsg,
+              totalBkProducts: 0,
+              matchedCount: 0,
+              updatedCount: 0,
+              outOfStockCount: 0,
+              restockedCount: 0,
+              unchangedCount: 0,
+              syncedAt: nowIso,
+              matches: [],
+            };
+          }
+
+          const bkList: Array<Record<string, any>> = Array.isArray(bkRes.data?.products)
+            ? bkRes.data.products
+            : Array.isArray(bkRes.data?.data)
+            ? bkRes.data.data
+            : Array.isArray(bkRes.data?.data?.products)
+            ? bkRes.data.data.products
+            : Array.isArray(bkRes.data)
+            ? bkRes.data
+            : [];
+
+          // Build strict lookup maps for O(1) matching
+          const byId = new Map<string, Record<string, any>>();
+          const bySanitizedId = new Map<string, Record<string, any>>();
+          const bySku = new Map<string, Record<string, any>>();
+          const byTitle = new Map<string, Record<string, any>>();
+
+          for (const raw of bkList) {
+            const bkId = String(raw.id ?? raw._id ?? '').trim();
+            if (!bkId) continue;
+            byId.set(bkId, raw);
+            const sanitized = bkId.replace(/[^a-zA-Z0-9_-]/g, '');
+            if (sanitized) bySanitizedId.set(sanitized, raw);
+
+            const derivedSku = `BK-${bkId.slice(-6).toUpperCase()}`;
+            bySku.set(derivedSku, raw);
+            if (raw.sku) bySku.set(String(raw.sku).trim().toUpperCase(), raw);
+
+            const normTitle = normalizeMatchText(raw.name || raw.title);
+            if (normTitle && !byTitle.has(normTitle)) {
+              byTitle.set(normTitle, raw);
+            }
+          }
+
+          const prodSnap = await getDocs(collection(workerDb, 'products'));
+          const matches: Array<{
+            productId: string;
+            productTitle: string;
+            bkId: string;
+            bkName: string;
+            matchBy: 'id' | 'sku' | 'title';
+            prevStock: number;
+            newStock: number;
+            prevInStock: boolean;
+            newInStock: boolean;
+            status: 'out_of_stock' | 'restocked' | 'updated' | 'linked' | 'unchanged';
+          }> = [];
+
+          let matchedCount = 0;
+          let updatedCount = 0;
+          let outOfStockCount = 0;
+          let restockedCount = 0;
+          let unchangedCount = 0;
+
+          for (const pDoc of prodSnap.docs) {
+            const p = pDoc.data() as Record<string, any>;
+            const productId = String(p.id || pDoc.id);
+            const productTitle = String(p.title || p.name || '').trim();
+            if (!productTitle) continue;
+
+            let matchedBk: Record<string, any> | undefined;
+            let matchBy: 'id' | 'sku' | 'title' | null = null;
+
+            // Priority 1: Exact businessKoroId or prod-bk-<id>
+            const existingBkId = String(p.businessKoroId || '').trim();
+            if (existingBkId && byId.has(existingBkId)) {
+              matchedBk = byId.get(existingBkId);
+              matchBy = 'id';
+            } else if (productId.startsWith('prod-bk-')) {
+              const stripped = productId.slice('prod-bk-'.length);
+              if (bySanitizedId.has(stripped)) {
+                matchedBk = bySanitizedId.get(stripped);
+                matchBy = 'id';
+              }
+            }
+
+            // Priority 2: Exact uppercase SKU match
+            if (!matchedBk && p.sku) {
+              const normSku = String(p.sku).trim().toUpperCase();
+              if (bySku.has(normSku)) {
+                matchedBk = bySku.get(normSku);
+                matchBy = 'sku';
+              }
+            }
+
+            // Priority 3: Exact normalized title match (when enabled)
+            if (!matchedBk && claim.config.matchByTitle) {
+              const normProdTitle = normalizeMatchText(productTitle);
+              if (normProdTitle && byTitle.has(normProdTitle)) {
+                matchedBk = byTitle.get(normProdTitle);
+                matchBy = 'title';
+              }
+            }
+
+            if (!matchedBk || !matchBy) continue;
+            matchedCount++;
+
+            const bkId = String(matchedBk.id ?? matchedBk._id ?? '').trim();
+            const bkName = String(matchedBk.name || matchedBk.title || productTitle).trim();
+            const bkInStock = matchedBk.inStock !== false;
+            const prevStock = Number(p.stockQuantity) || 0;
+            const prevInStock = p.inStock !== undefined ? Boolean(p.inStock) : prevStock > 0;
+
+            let newStock = prevStock;
+            let newInStock = bkInStock;
+
+            if (!bkInStock) {
+              newStock = 0;
+              newInStock = false;
+            } else if (typeof matchedBk.stock === 'number' && !Number.isNaN(matchedBk.stock)) {
+              newStock = Math.max(0, Math.round(matchedBk.stock));
+              newInStock = newStock > 0;
+            } else if (prevStock <= 0) {
+              newStock = claim.config.restockDefaultQty;
+              newInStock = true;
+            }
+
+            // Update matching color/size variant stock if BK provides variant availability
+            const bkVariants: Array<Record<string, any>> = Array.isArray(matchedBk.variants)
+              ? matchedBk.variants
+              : [];
+            let variantsChanged = false;
+            let colorsChanged = false;
+            let sizesChanged = false;
+
+            let updatedColors = p.colors;
+            let updatedSizes = p.sizes;
+
+            if (bkVariants.length > 0) {
+              if (Array.isArray(p.colors) && p.colors.length > 0) {
+                const colorAvail = new Map<string, boolean>();
+                for (const v of bkVariants) {
+                  const cname = normalizeMatchText(v?.color);
+                  if (!cname) continue;
+                  const vInStock = v?.inStock !== false;
+                  colorAvail.set(cname, (colorAvail.get(cname) || false) || vInStock);
+                }
+                updatedColors = p.colors.map((c: any) => {
+                  if (typeof c === 'string') return c;
+                  const cname = normalizeMatchText(c?.name);
+                  if (!cname || !colorAvail.has(cname)) return c;
+                  const avail = colorAvail.get(cname)!;
+                  const curQty =
+                    c.stockQuantity !== undefined ? Number(c.stockQuantity) : prevStock;
+                  const nextQty = !avail
+                    ? 0
+                    : curQty <= 0
+                    ? claim.config.restockDefaultQty
+                    : curQty;
+                  if (nextQty !== c.stockQuantity) {
+                    colorsChanged = true;
+                    return { ...c, stockQuantity: nextQty };
+                  }
+                  return c;
+                });
+              }
+
+              if (Array.isArray(p.sizes) && p.sizes.length > 0) {
+                const sizeAvail = new Map<string, boolean>();
+                for (const v of bkVariants) {
+                  const sname = normalizeMatchText(v?.size);
+                  if (!sname) continue;
+                  const vInStock = v?.inStock !== false;
+                  sizeAvail.set(sname, (sizeAvail.get(sname) || false) || vInStock);
+                }
+                updatedSizes = p.sizes.map((s: any) => {
+                  if (typeof s === 'string') return s;
+                  const sname = normalizeMatchText(s?.name);
+                  if (!sname || !sizeAvail.has(sname)) return s;
+                  const avail = sizeAvail.get(sname)!;
+                  const curQty =
+                    s.stockQuantity !== undefined ? Number(s.stockQuantity) : prevStock;
+                  const nextQty = !avail
+                    ? 0
+                    : curQty <= 0
+                    ? claim.config.restockDefaultQty
+                    : curQty;
+                  if (nextQty !== s.stockQuantity) {
+                    sizesChanged = true;
+                    return { ...s, stockQuantity: nextQty };
+                  }
+                  return s;
+                });
+              }
+
+              const prevVarJson = JSON.stringify(Array.isArray(p.variants) ? p.variants : []);
+              const nextVarJson = JSON.stringify(bkVariants);
+              if (prevVarJson !== nextVarJson) {
+                variantsChanged = true;
+              }
+            }
+
+            const stockChanged =
+              newStock !== prevStock ||
+              newInStock !== prevInStock ||
+              colorsChanged ||
+              sizesChanged ||
+              variantsChanged;
+            const linkMissing = p.businessKoroId !== bkId || p.externalSource !== 'businesskoro';
+
+            let status: 'out_of_stock' | 'restocked' | 'updated' | 'linked' | 'unchanged' =
+              'unchanged';
+
+            if (!newInStock && prevInStock) {
+              status = 'out_of_stock';
+              outOfStockCount++;
+            } else if (newInStock && !prevInStock) {
+              status = 'restocked';
+              restockedCount++;
+            } else if (stockChanged) {
+              status = 'updated';
+            } else if (linkMissing) {
+              status = 'linked';
+            } else {
+              unchangedCount++;
+            }
+
+            // Quota efficiency: ONLY write to Firestore if stock or link metadata actually changed
+            if (stockChanged || linkMissing) {
+              const patch: Record<string, any> = {
+                stockQuantity: newStock,
+                inStock: newInStock,
+                businessKoroId: bkId,
+                externalSource: 'businesskoro',
+                stockSyncMatchBy: matchBy,
+                stockSyncedAt: nowIso,
+                updatedAt: nowIso,
+              };
+              if (colorsChanged && Array.isArray(updatedColors)) patch.colors = updatedColors;
+              if (sizesChanged && Array.isArray(updatedSizes)) patch.sizes = updatedSizes;
+              if (variantsChanged) patch.variants = bkVariants;
+
+              await setDoc(doc(workerDb, 'products', pDoc.id), patch, { merge: true });
+              updatedCount++;
+            }
+
+            matches.push({
+              productId,
+              productTitle,
+              bkId,
+              bkName,
+              matchBy,
+              prevStock,
+              newStock,
+              prevInStock,
+              newInStock,
+              status,
+            });
+          }
+
+          await setDoc(
+            bkSettingsRef,
+            {
+              lastSyncAt: nowIso,
+              lockUntil: '',
+              lastMatchedCount: matchedCount,
+              lastUpdatedCount: updatedCount,
+              lastOutOfStockCount: outOfStockCount,
+              lastRestockedCount: restockedCount,
+              lastUnchangedCount: unchangedCount,
+              lastError: '',
+              updatedAt: nowIso,
+            },
+            { merge: true }
+          );
+
+          return {
+            success: true,
+            totalBkProducts: bkList.length,
+            matchedCount,
+            updatedCount,
+            outOfStockCount,
+            restockedCount,
+            unchangedCount,
+            syncedAt: nowIso,
+            matches,
+          };
+        } catch (syncErr: unknown) {
+          const err = syncErr as { message?: string };
+          const errMsg = err.message || 'Stock sync failed unexpectedly.';
+          await setDoc(
+            bkSettingsRef,
+            {
+              lockUntil: '',
+              lastError: errMsg,
+              updatedAt: new Date().toISOString(),
+            },
+            { merge: true }
+          ).catch(() => {});
+          return {
+            success: false,
+            error: errMsg,
+            totalBkProducts: 0,
+            matchedCount: 0,
+            updatedCount: 0,
+            outOfStockCount: 0,
+            restockedCount: 0,
+            unchangedCount: 0,
+            syncedAt: nowIso,
+            matches: [],
+          };
+        }
+      };
+
+      // 4a. Business Koro Server Configuration Status (never exposes the key itself)
+      server.middlewares.use('/api/businesskoro/status', (req, res) => {
+        res.setHeader('Content-Type', 'application/json');
+        res.setHeader('Access-Control-Allow-Origin', '*');
+        const hasEnvKey = Boolean((process.env.BUSINESSKORO_API_KEY || '').trim());
+        res.statusCode = 200;
+        res.end(
+          JSON.stringify({
+            configured: hasEnvKey,
+            source: hasEnvKey ? 'server_env' : 'none',
+          })
+        );
+      });
+
+      // 4b. Business Koro Auto Stock Sync (Matching Products Only)
+      server.middlewares.use('/api/businesskoro/sync-stock', async (req, res) => {
+        res.setHeader('Content-Type', 'application/json');
+        res.setHeader('Access-Control-Allow-Origin', '*');
+        res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
+        res.setHeader('Access-Control-Allow-Headers', 'Content-Type, x-api-key, x-origin');
+
+        if (req.method === 'OPTIONS') {
+          res.statusCode = 200;
+          res.end();
+          return;
+        }
+
+        try {
+          const buffers: Buffer[] = [];
+          for await (const chunk of req) {
+            buffers.push(Buffer.from(chunk));
+          }
+          let body: Record<string, any> = {};
+          try {
+            body = JSON.parse(Buffer.concat(buffers).toString('utf-8') || '{}');
+          } catch {
+            // ignore
+          }
+
+          const result = await runBusinessKoroStockSyncToFirestore({
+            force: true,
+            restockDefaultQty:
+              typeof body.restockDefaultQty === 'number' ? body.restockDefaultQty : undefined,
+            matchByTitle:
+              typeof body.matchByTitle === 'boolean' ? body.matchByTitle : undefined,
+            apiKeyOverride: (req.headers['x-api-key'] as string) || body.apiKey || '',
+            originOverride: (req.headers['x-origin'] as string) || body.origin || '',
+          });
+
+          if ((result as any).skipped) {
+            res.statusCode = 409;
+            res.end(
+              JSON.stringify({
+                success: false,
+                error: 'A stock sync is already running. Please wait a moment and try again.',
+              })
+            );
+            return;
+          }
+
+          res.statusCode = (result as any).success ? 200 : 400;
+          res.end(JSON.stringify(result));
+        } catch (err: unknown) {
+          const error = err as { message?: string };
+          res.statusCode = 500;
+          res.end(
+            JSON.stringify({
+              success: false,
+              error: error.message || 'BusinessKoro stock sync failed.',
+            })
+          );
+        }
+      });
+
+      // 4c. Business Koro API Integration: Product List
       // GET https://api.businesskoro.com/api/v1/storefront/products
       server.middlewares.use('/api/businesskoro/products', async (req, res) => {
         res.setHeader('Content-Type', 'application/json');
@@ -598,35 +1186,29 @@ function productImporterPlugin(): Plugin {
 
         try {
           const urlObj = new URL(req.url || '', `http://${req.headers.host}`);
-          let apiKey = (req.headers['x-api-key'] as string) || urlObj.searchParams.get('apiKey') || '';
+          let candidateKey = (req.headers['x-api-key'] as string) || urlObj.searchParams.get('apiKey') || '';
           let originHeader = (req.headers['x-origin'] as string) || urlObj.searchParams.get('origin') || '';
-          const browserOrigin = (req.headers['origin'] as string) || '';
-          if (!originHeader && browserOrigin && !browserOrigin.includes('run.app') && !browserOrigin.includes('localhost') && !browserOrigin.includes('ais-')) {
-            originHeader = browserOrigin;
-          }
-          if (!originHeader) {
-            originHeader = 'https://xeeroo.com';
-          }
 
-          if (!apiKey && req.method === 'POST') {
+          if (!candidateKey && req.method === 'POST') {
             const buffers: Buffer[] = [];
             for await (const chunk of req) {
               buffers.push(Buffer.from(chunk));
             }
             try {
               const body = JSON.parse(Buffer.concat(buffers).toString('utf-8'));
-              apiKey = body.apiKey || apiKey;
+              candidateKey = body.apiKey || candidateKey;
               originHeader = body.origin || originHeader;
             } catch {
               // ignore
             }
           }
 
+          const apiKey = resolveBusinessKoroApiKey(candidateKey);
           if (!apiKey) {
             res.statusCode = 400;
             res.end(JSON.stringify({
               success: false,
-              error: 'Business Koro API key is required. Please provide "x-api-key" header or apiKey param.',
+              error: 'BUSINESSKORO_API_KEY is not configured in server environment secrets.',
             }));
             return;
           }
@@ -657,8 +1239,8 @@ function productImporterPlugin(): Plugin {
 
         try {
           const urlObj = new URL(req.url || '', `http://${req.headers.host}`);
-          let apiKey = (req.headers['x-api-key'] as string) || urlObj.searchParams.get('apiKey') || '';
-          let originHeader = (req.headers['x-origin'] as string) || (req.headers['origin'] as string) || urlObj.searchParams.get('origin') || '';
+          let candidateKey = (req.headers['x-api-key'] as string) || urlObj.searchParams.get('apiKey') || '';
+          let originHeader = (req.headers['x-origin'] as string) || urlObj.searchParams.get('origin') || '';
 
           // Read body
           const buffers: Buffer[] = [];
@@ -673,14 +1255,15 @@ function productImporterPlugin(): Plugin {
             // ignore
           }
 
-          apiKey = apiKey || parsedBody.apiKey || '';
+          candidateKey = candidateKey || parsedBody.apiKey || '';
           originHeader = originHeader || parsedBody.origin || '';
+          const apiKey = resolveBusinessKoroApiKey(candidateKey);
 
           if (!apiKey) {
             res.statusCode = 400;
             res.end(JSON.stringify({
               success: false,
-              error: 'Business Koro API key is required.',
+              error: 'BUSINESSKORO_API_KEY is not configured in server environment secrets.',
             }));
             return;
           }
@@ -688,6 +1271,10 @@ function productImporterPlugin(): Plugin {
           // Build Business Koro payload
           const orderPayload = {
             productId: parsedBody.productId,
+            ...(Array.isArray(parsedBody.items) && parsedBody.items.length > 0
+              ? { items: parsedBody.items }
+              : {}),
+            ...(parsedBody.externalOrderId ? { externalOrderId: parsedBody.externalOrderId } : {}),
             customerName: parsedBody.customerName,
             customerPhone: parsedBody.customerPhone,
             customerAddress: parsedBody.customerAddress,
@@ -728,17 +1315,32 @@ function productImporterPlugin(): Plugin {
 
         try {
           const urlObj = new URL(req.url || '', `http://${req.headers.host}`);
-          const apiKey = (req.headers['x-api-key'] as string) || urlObj.searchParams.get('apiKey') || '';
+          const candidateKey = (req.headers['x-api-key'] as string) || urlObj.searchParams.get('apiKey') || '';
+          const apiKey = resolveBusinessKoroApiKey(candidateKey);
           const orderId = urlObj.searchParams.get('orderId');
-          const originHeader = (req.headers['x-origin'] as string) || (req.headers['origin'] as string) || urlObj.searchParams.get('origin') || '';
+          const externalOrderId = urlObj.searchParams.get('externalOrderId');
+          const originHeader = (req.headers['x-origin'] as string) || urlObj.searchParams.get('origin') || '';
 
-          if (!apiKey || !orderId) {
+          if (!apiKey) {
             res.statusCode = 400;
-            res.end(JSON.stringify({ success: false, error: 'Both "apiKey" and "orderId" parameters are required.' }));
+            res.end(JSON.stringify({
+              success: false,
+              error: 'BUSINESSKORO_API_KEY is not configured in server environment secrets.',
+            }));
             return;
           }
 
-          const result = await executeBusinessKoroRequest(`/api/v1/storefront/orders/${encodeURIComponent(orderId)}`, 'GET', apiKey, originHeader);
+          if (!orderId && !externalOrderId) {
+            res.statusCode = 400;
+            res.end(JSON.stringify({ success: false, error: 'Either "orderId" or "externalOrderId" parameter is required.' }));
+            return;
+          }
+
+          const targetPath = orderId
+            ? `/api/v1/storefront/orders/${encodeURIComponent(orderId)}`
+            : `/api/v1/storefront/orders?externalOrderId=${encodeURIComponent(externalOrderId!)}`;
+
+          const result = await executeBusinessKoroRequest(targetPath, 'GET', apiKey, originHeader);
           res.statusCode = result.status;
           res.end(JSON.stringify(result.data));
         } catch (err: unknown) {
@@ -1330,10 +1932,17 @@ function productImporterPlugin(): Plugin {
                   onlyUnpostedProducts: resolvedCycleMode === 'unposted_only',
                   repostCooldownDays: resolvedCooldownDays,
                   lastAutoPostedProductId: d.lastAutoPostedProductId || '',
-                  customPrefix: d.customPrefix || '🔥 NEW ARRIVAL AT XEEROO!',
+                  customPrefix:
+                    d.customPrefix === '🔥 NEW ARRIVAL AT XEEROO!'
+                      ? ''
+                      : String(d.customPrefix || '').trim(),
                   customHashtags:
-                    d.customHashtags ||
-                    '#XEEROO #OnlineShopping #Bangladesh #EcommerceBD #Gadgets #Tech',
+                    d.customHashtags === undefined
+                      ? '#XEEROO'
+                      : d.customHashtags ===
+                        '#XEEROO #OnlineShopping #Bangladesh #EcommerceBD #Gadgets #Tech'
+                      ? '#XEEROO'
+                      : String(d.customHashtags || '').trim(),
                   includePrice: d.includePrice !== false,
                   includeLink: d.includeLink !== false,
                   websiteUrl: d.websiteUrl || DEFAULT_WEBSITE_URL,
@@ -1452,34 +2061,56 @@ function productImporterPlugin(): Plugin {
             const code = String(target.shortCode || target.id || target.slug || '').trim();
             const productUrl = `${cleanBase}/#/p/${encodeURIComponent(code)}`;
 
+            const dummyFeaturePatterns = [
+              /business\s*koro/i,
+              /supplied via/i,
+              /base suggested price/i,
+              /reseller markup/i,
+              /markup profit/i,
+              /api catalog/i,
+              /imported web catalog/i,
+              /official hardware specs/i,
+              /global hardware spec/i,
+              /original manufacturer quality/i,
+              /fast delivery across bangladesh/i,
+              /xeeroo warranty covered/i,
+              /authentic warranty/i,
+              /verified supplier/i,
+            ];
+
             const captionLines: string[] = [];
             if (cfg.customPrefix) {
-              captionLines.push(cfg.customPrefix, '━━━━━━━━━━━━━━━━━━━━');
+              captionLines.push(cfg.customPrefix, '');
             }
-            captionLines.push(`📦 ${target.title}`);
+            captionLines.push(String(target.title || '').trim());
             if (cfg.includePrice) {
               const priceVal = Math.round(Number(target.currentPrice ?? target.price) || 0);
-              captionLines.push(`💰 Price: ৳${priceVal.toLocaleString('en-US')}`);
+              captionLines.push(`মূল্য: ৳${priceVal.toLocaleString('en-US')}`);
             }
             if (Array.isArray(target.features) && target.features.length > 0) {
-              captionLines.push('', '✨ Key Features:');
-              target.features.slice(0, 6).forEach((f: string) => {
-                const t = String(f || '').replace(/^[•\-\*]\s*/, '').trim();
-                if (t) captionLines.push(` • ${t}`);
-              });
+              const realFeatures = target.features
+                .map((f: string) => String(f || '').replace(/^[•\-\*]\s*/, '').trim())
+                .filter((f: string) => f.length > 0 && !dummyFeaturePatterns.some((re) => re.test(f)));
+              if (realFeatures.length > 0) {
+                captionLines.push('');
+                realFeatures.slice(0, 5).forEach((t: string) => {
+                  captionLines.push(`• ${t}`);
+                });
+              }
             }
-            captionLines.push('', '━━━━━━━━━━━━━━━━━━━━');
             if (cfg.includeLink) {
-              captionLines.push('🛒 সরাসরি ওয়েবসাইট থেকে অর্ডার করুন:', `👉 ${productUrl}`, '');
+              captionLines.push('', `অর্ডার করুন: ${productUrl}`);
             }
             captionLines.push(
+              '',
               target.requireFullPayment
-                ? '💳 প্রিপেইড অর্ডার: ওয়েবসাইট থেকে অগ্রিম ফুল পেমেন্ট করে অর্ডার কনফার্ম করতে হবে।'
-                : '🚚 সারা বাংলাদেশে ক্যাশ অন ডেলিভারি (Cash on Delivery) সুবিধা!',
-              '📞 Hotline / WhatsApp: +8801570243005',
-              '━━━━━━━━━━━━━━━━━━━━'
+                ? 'প্রিপেইড অর্ডার: ওয়েবসাইট থেকে অগ্রিম ফুল পেমেন্ট করে অর্ডার কনফার্ম করতে হবে।'
+                : 'সারা বাংলাদেশে ক্যাশ অন ডেলিভারি সুবিধা।',
+              'WhatsApp: +8801570243005'
             );
-            if (cfg.customHashtags) captionLines.push(cfg.customHashtags);
+            if (cfg.customHashtags) {
+              captionLines.push('', cfg.customHashtags);
+            }
             const caption = captionLines.join('\n');
 
             // Resolve Page Access Token
@@ -1610,6 +2241,52 @@ function productImporterPlugin(): Plugin {
       };
 
       startBackgroundFacebookAutoPoster();
+
+      // 10. Background BusinessKoro Auto Stock Sync Worker (matching products only)
+      const startBackgroundBusinessKoroStockSync = () => {
+        let isBkWorkerBusy = false;
+        let bkNextCheckEarliestMs = 0;
+
+        const runBkStockCycle = async () => {
+          if (isBkWorkerBusy) return;
+          if (!resolveBusinessKoroApiKey()) return;
+          if (Date.now() < bkNextCheckEarliestMs) return;
+
+          isBkWorkerBusy = true;
+          try {
+            const res = await runBusinessKoroStockSyncToFirestore({ force: false });
+            if ((res as any).skipped) {
+              bkNextCheckEarliestMs = Date.now() + ((res as any).nextDelayMs || 5 * 60 * 1000);
+              return;
+            }
+            if ((res as any).success) {
+              console.log(
+                `[BusinessKoro Stock Sync] Matched: ${(res as any).matchedCount}, Updated: ${(res as any).updatedCount}, OOS: ${(res as any).outOfStockCount}, Restocked: ${(res as any).restockedCount}`
+              );
+            }
+            bkNextCheckEarliestMs = Date.now() + 5 * 60 * 1000;
+          } catch (err) {
+            console.warn('[BusinessKoro Stock Sync] Notice:', err);
+            bkNextCheckEarliestMs = Date.now() + 5 * 60 * 1000;
+          } finally {
+            isBkWorkerBusy = false;
+          }
+        };
+
+        const bkBootTimeout = setTimeout(() => {
+          runBkStockCycle().catch(() => {});
+        }, 25 * 1000);
+        const bkLoopInterval = setInterval(() => {
+          runBkStockCycle().catch(() => {});
+        }, 5 * 60 * 1000);
+
+        server.httpServer?.once('close', () => {
+          clearTimeout(bkBootTimeout);
+          clearInterval(bkLoopInterval);
+        });
+      };
+
+      startBackgroundBusinessKoroStockSync();
     },
   };
 }

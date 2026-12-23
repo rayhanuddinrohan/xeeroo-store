@@ -24,7 +24,7 @@ import {
   limit,
   runTransaction,
 } from "firebase/firestore";
-import { Product, User, Category, Order, OrderStatus, BannerSlide, AppNotification, UserRole, TelegramConfig, FacebookConfig } from "../types";
+import { Product, User, Category, Order, OrderStatus, BannerSlide, AppNotification, UserRole, TelegramConfig, FacebookConfig, BusinessKoroSyncConfig } from "../types";
 import { getProductShortCode, generateAlphanumericId, isAlphanumericProductId } from "../utils/productUrl";
 import { normalizeProductColors, normalizeProductSizes } from "../utils/productVariants";
 import { DEFAULT_FACEBOOK_CONFIG } from "../utils/facebook";
@@ -504,6 +504,10 @@ export const saveFirestoreProduct = async (product: Product): Promise<boolean> =
     if (product.facebookPostId) cleanPayload.facebookPostId = product.facebookPostId;
     if (product.facebookPostUrl) cleanPayload.facebookPostUrl = product.facebookPostUrl;
     if (product.facebookPostedAt) cleanPayload.facebookPostedAt = product.facebookPostedAt;
+    if (product.businessKoroId) cleanPayload.businessKoroId = product.businessKoroId;
+    if (product.externalSource) cleanPayload.externalSource = product.externalSource;
+    if (product.stockSyncedAt) cleanPayload.stockSyncedAt = product.stockSyncedAt;
+    if (product.stockSyncMatchBy) cleanPayload.stockSyncMatchBy = product.stockSyncMatchBy;
     if (product.priority !== undefined && product.priority !== null && Number(product.priority) > 0) {
       cleanPayload.priority = Number(product.priority);
     } else {
@@ -640,6 +644,15 @@ export const subscribeToFirestoreProducts = (
             facebookPostId: data.facebookPostId || undefined,
             facebookPostUrl: data.facebookPostUrl || undefined,
             facebookPostedAt: data.facebookPostedAt || undefined,
+            businessKoroId: data.businessKoroId || undefined,
+            externalSource: data.externalSource === 'businesskoro' ? 'businesskoro' : undefined,
+            stockSyncedAt: data.stockSyncedAt || undefined,
+            stockSyncMatchBy:
+              data.stockSyncMatchBy === 'id' ||
+              data.stockSyncMatchBy === 'sku' ||
+              data.stockSyncMatchBy === 'title'
+                ? data.stockSyncMatchBy
+                : undefined,
           });
         }
       });
@@ -741,6 +754,15 @@ export const fetchFirestoreProducts = async (): Promise<Product[]> => {
           facebookPostId: data.facebookPostId || undefined,
           facebookPostUrl: data.facebookPostUrl || undefined,
           facebookPostedAt: data.facebookPostedAt || undefined,
+          businessKoroId: data.businessKoroId || undefined,
+          externalSource: data.externalSource === 'businesskoro' ? 'businesskoro' : undefined,
+          stockSyncedAt: data.stockSyncedAt || undefined,
+          stockSyncMatchBy:
+            data.stockSyncMatchBy === 'id' ||
+            data.stockSyncMatchBy === 'sku' ||
+            data.stockSyncMatchBy === 'title'
+              ? data.stockSyncMatchBy
+              : undefined,
         });
       }
     });
@@ -811,6 +833,15 @@ export const fetchFirestoreProductByIdentifier = async (identifier: string): Pro
       colors: Array.isArray(data.colors) ? normalizeProductColors(data.colors) : undefined,
       sizes: Array.isArray(data.sizes) ? normalizeProductSizes(data.sizes) : undefined,
       requireFullPayment: Boolean(data.requireFullPayment),
+      businessKoroId: data.businessKoroId || undefined,
+      externalSource: data.externalSource === 'businesskoro' ? 'businesskoro' : undefined,
+      stockSyncedAt: data.stockSyncedAt || undefined,
+      stockSyncMatchBy:
+        data.stockSyncMatchBy === 'id' ||
+        data.stockSyncMatchBy === 'sku' ||
+        data.stockSyncMatchBy === 'title'
+          ? data.stockSyncMatchBy
+          : undefined,
     };
   };
 
@@ -1644,8 +1675,9 @@ export const saveFirestoreFacebookConfig = async (config: FacebookConfig): Promi
         ...(config.autoPostLockUntil !== undefined ? { autoPostLockUntil: config.autoPostLockUntil } : {}),
         ...(config.lastAutoPostedProductId !== undefined ? { lastAutoPostedProductId: config.lastAutoPostedProductId } : {}),
         ...(config.lastAutoPostedProductTitle !== undefined ? { lastAutoPostedProductTitle: config.lastAutoPostedProductTitle } : {}),
-        customPrefix: config.customPrefix || '🔥 NEW ARRIVAL AT XEEROO!',
-        customHashtags: config.customHashtags || '#XEEROO #OnlineShopping #Bangladesh #EcommerceBD #Gadgets #Tech',
+        customPrefix: (config.customPrefix || '').trim(),
+        customHashtags:
+          config.customHashtags !== undefined ? config.customHashtags.trim() : '#XEEROO',
         includePrice: config.includePrice !== false,
         includeLink: config.includeLink !== false,
         pageName: config.pageName || 'X E E R O O',
@@ -1695,8 +1727,14 @@ const mapDocToFacebookConfig = (d: Record<string, any>): FacebookConfig => {
     autoPostLockUntil: d.autoPostLockUntil || undefined,
     lastAutoPostedProductId: d.lastAutoPostedProductId || undefined,
     lastAutoPostedProductTitle: d.lastAutoPostedProductTitle || undefined,
-    customPrefix: d.customPrefix || DEFAULT_FACEBOOK_CONFIG.customPrefix,
-    customHashtags: d.customHashtags || DEFAULT_FACEBOOK_CONFIG.customHashtags,
+    customPrefix:
+      d.customPrefix === '🔥 NEW ARRIVAL AT XEEROO!' ? '' : String(d.customPrefix || ''),
+    customHashtags:
+      d.customHashtags === undefined
+        ? '#XEEROO'
+        : d.customHashtags === '#XEEROO #OnlineShopping #Bangladesh #EcommerceBD #Gadgets #Tech'
+        ? '#XEEROO'
+        : String(d.customHashtags || ''),
     includePrice: d.includePrice !== false,
     includeLink: d.includeLink !== false,
     pageName: d.pageName || 'X E E R O O',
@@ -1919,6 +1957,100 @@ export const subscribeToFirestoreCheckoutSettings = (
     },
     (err) => {
       console.warn('Firestore onSnapshot checkout settings error:', err);
+      onError?.(err);
+    }
+  );
+};
+
+// ==========================================
+// 12. BusinessKoro Auto Stock Sync Settings
+// ==========================================
+export const DEFAULT_BUSINESSKORO_SYNC_CONFIG: BusinessKoroSyncConfig = {
+  autoStockSyncEnabled: true,
+  syncIntervalMinutes: 30,
+  restockDefaultQty: 20,
+  matchByTitle: true,
+};
+
+const mapDocToBusinessKoroSyncConfig = (d: Record<string, any>): BusinessKoroSyncConfig => ({
+  autoStockSyncEnabled:
+    d.autoStockSyncEnabled !== undefined ? Boolean(d.autoStockSyncEnabled) : true,
+  syncIntervalMinutes:
+    typeof d.syncIntervalMinutes === 'number' && d.syncIntervalMinutes >= 15
+      ? d.syncIntervalMinutes
+      : 30,
+  restockDefaultQty:
+    typeof d.restockDefaultQty === 'number' && d.restockDefaultQty >= 1
+      ? Math.round(d.restockDefaultQty)
+      : 20,
+  matchByTitle: d.matchByTitle !== undefined ? Boolean(d.matchByTitle) : true,
+  lastSyncAt: d.lastSyncAt || undefined,
+  lockUntil: d.lockUntil || undefined,
+  lastMatchedCount: typeof d.lastMatchedCount === 'number' ? d.lastMatchedCount : undefined,
+  lastUpdatedCount: typeof d.lastUpdatedCount === 'number' ? d.lastUpdatedCount : undefined,
+  lastOutOfStockCount:
+    typeof d.lastOutOfStockCount === 'number' ? d.lastOutOfStockCount : undefined,
+  lastRestockedCount: typeof d.lastRestockedCount === 'number' ? d.lastRestockedCount : undefined,
+  lastUnchangedCount: typeof d.lastUnchangedCount === 'number' ? d.lastUnchangedCount : undefined,
+  lastError: d.lastError || undefined,
+  updatedAt: d.updatedAt || undefined,
+});
+
+export const saveFirestoreBusinessKoroSyncConfig = async (
+  config: Partial<{
+    autoStockSyncEnabled: boolean;
+    syncIntervalMinutes: number;
+    restockDefaultQty: number;
+    matchByTitle: boolean;
+  }>
+): Promise<boolean> => {
+  try {
+    const docRef = doc(db, 'settings', 'businesskoro');
+    await setDoc(
+      docRef,
+      removeUndefinedValues({
+        ...config,
+        updatedAt: new Date().toISOString(),
+      }),
+      { merge: true }
+    );
+    return true;
+  } catch (err) {
+    console.warn('Failed to save BusinessKoro sync config to Firestore:', err);
+    return false;
+  }
+};
+
+export const fetchFirestoreBusinessKoroSyncConfig = async (): Promise<BusinessKoroSyncConfig> => {
+  try {
+    const docRef = doc(db, 'settings', 'businesskoro');
+    const snap = await getDoc(docRef);
+    if (snap.exists()) {
+      return mapDocToBusinessKoroSyncConfig(snap.data());
+    }
+    return { ...DEFAULT_BUSINESSKORO_SYNC_CONFIG };
+  } catch (err) {
+    console.warn('Failed to fetch BusinessKoro sync config from Firestore:', err);
+    return { ...DEFAULT_BUSINESSKORO_SYNC_CONFIG };
+  }
+};
+
+export const subscribeToFirestoreBusinessKoroSyncConfig = (
+  onUpdate: (config: BusinessKoroSyncConfig) => void,
+  onError?: (err: unknown) => void
+) => {
+  const docRef = doc(db, 'settings', 'businesskoro');
+  return onSnapshot(
+    docRef,
+    (snap) => {
+      if (snap.exists()) {
+        onUpdate(mapDocToBusinessKoroSyncConfig(snap.data()));
+      } else {
+        onUpdate({ ...DEFAULT_BUSINESSKORO_SYNC_CONFIG });
+      }
+    },
+    (err) => {
+      console.warn('Firestore onSnapshot businesskoro settings error:', err);
       onError?.(err);
     }
   );

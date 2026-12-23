@@ -3,23 +3,23 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { useStore } from '../../context/StoreContext';
+import {
+  fetchBusinessKoroServerStatus,
+  triggerBusinessKoroStockSync,
+} from '../../services/productImportService';
 import {
   X,
   RefreshCw,
-  Key,
-  Database,
   CheckCircle2,
   AlertCircle,
-  ExternalLink,
   Layers,
   ArrowRight,
-  Eye,
-  EyeOff,
-  Sparkles,
+  ShieldCheck,
+  ShieldAlert,
+  Activity,
 } from 'lucide-react';
-import { formatBDT } from '../../utils/currency';
 
 interface SyncProductsModalProps {
   isOpen: boolean;
@@ -29,54 +29,64 @@ interface SyncProductsModalProps {
 export const SyncProductsModal: React.FC<SyncProductsModalProps> = ({ isOpen, onClose }) => {
   const { categories, syncBusinessKoroProducts, setDashboardTab, addToast } = useStore();
 
-  const [apiKey, setApiKey] = useState(() => {
-    try {
-      return localStorage.getItem('bk_api_key') || 'bkr_aad2d61b33846e51b56d3c413c8b3c1d94f7e6602ee5fd0c';
-    } catch {
-      return 'bkr_aad2d61b33846e51b56d3c413c8b3c1d94f7e6602ee5fd0c';
-    }
-  });
-  const [showKey, setShowKey] = useState(false);
+  const [serverConfigured, setServerConfigured] = useState<boolean | null>(null);
   const [targetCategory, setTargetCategory] = useState<string>(categories[0]?.id || 'cat-audio');
   const [isSyncing, setIsSyncing] = useState(false);
+  const [isStockSyncing, setIsStockSyncing] = useState(false);
   const [progress, setProgress] = useState<{ synced: number; total: number } | null>(null);
   const [syncResult, setSyncResult] = useState<{
     success: boolean;
-    count: number;
     message: string;
   } | null>(null);
 
+  useEffect(() => {
+    if (!isOpen) return;
+    let mounted = true;
+    fetchBusinessKoroServerStatus().then((status) => {
+      if (mounted) setServerConfigured(status.configured);
+    });
+    return () => {
+      mounted = false;
+    };
+  }, [isOpen]);
+
   if (!isOpen) return null;
 
-  const handleStartSync = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const cleanKey = apiKey.trim();
-    if (!cleanKey) {
-      addToast('BusinessKoro API Key (x-api-key) is required.', 'error');
-      return;
-    }
+  const busy = isSyncing || isStockSyncing;
 
+  const handleStockOnlySync = async () => {
+    setIsStockSyncing(true);
+    setProgress(null);
+    setSyncResult(null);
     try {
-      localStorage.setItem('bk_api_key', cleanKey);
-    } catch {
-      // ignore
+      const res = await triggerBusinessKoroStockSync();
+      const summary = `Matched ${res.matchedCount} products • Updated ${res.updatedCount} (Out of stock: ${res.outOfStockCount}, Restocked: ${res.restockedCount}, Unchanged: ${res.unchangedCount}).`;
+      setSyncResult({ success: true, message: summary });
+      addToast(`Stock synced: ${res.updatedCount} updated out of ${res.matchedCount} matched.`, 'success');
+    } catch (err: any) {
+      const msg = err.message || 'Stock sync failed.';
+      setSyncResult({ success: false, message: msg });
+      addToast(msg, 'error');
+    } finally {
+      setIsStockSyncing(false);
     }
+  };
 
+  const handleFullImportSync = async (e: React.FormEvent) => {
+    e.preventDefault();
     setIsSyncing(true);
     setProgress(null);
     setSyncResult(null);
 
     try {
-      const res = await syncBusinessKoroProducts(cleanKey, targetCategory, (synced, total) => {
+      const res = await syncBusinessKoroProducts(undefined, targetCategory, (synced, total) => {
         setProgress({ synced, total });
       });
-
-      setSyncResult(res);
+      setSyncResult({ success: res.success, message: res.message });
     } catch (err: any) {
       setSyncResult({
         success: false,
-        count: 0,
-        message: err.message || 'Sync failed. Please check your API key and connection.',
+        message: err.message || 'Sync failed. Please verify BUSINESSKORO_API_KEY in server secrets.',
       });
     } finally {
       setIsSyncing(false);
@@ -84,29 +94,29 @@ export const SyncProductsModal: React.FC<SyncProductsModalProps> = ({ isOpen, on
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/70 backdrop-blur-xs animate-in fade-in duration-150">
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/70 backdrop-blur-xs">
       <div className="bg-white w-full max-w-lg rounded-2xl shadow-2xl border border-gray-200 overflow-hidden flex flex-col max-h-[90vh]">
         {/* Header */}
-        <div className="px-6 py-4 bg-gradient-to-r from-slate-900 via-slate-800 to-indigo-950 text-white flex items-center justify-between">
+        <div className="px-6 py-4 bg-slate-900 text-white flex items-center justify-between">
           <div className="flex items-center gap-3">
             <div className="w-9 h-9 rounded-xl bg-emerald-500/20 border border-emerald-500/40 flex items-center justify-center text-emerald-400">
-              <RefreshCw className={`w-4 h-4 ${isSyncing ? 'animate-spin' : ''}`} />
+              <RefreshCw className={`w-4 h-4 ${busy ? 'animate-spin' : ''}`} />
             </div>
             <div>
               <h3 className="text-sm font-bold flex items-center gap-2">
-                <span>Sync / Import Products via API</span>
-                <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500 text-white font-mono font-bold">
-                  BusinessKoro
+                <span>BusinessKoro API Sync</span>
+                <span className="text-[10px] px-2 py-0.5 rounded bg-emerald-600 text-white font-mono font-bold">
+                  Server Proxy
                 </span>
               </h3>
               <p className="text-[11px] text-slate-300">
-                Automated catalog sync to Firestore database
+                Matching stock updates & safe catalog import
               </p>
             </div>
           </div>
           <button
             onClick={onClose}
-            disabled={isSyncing}
+            disabled={busy}
             className="text-slate-400 hover:text-white p-1 rounded-lg transition-colors cursor-pointer disabled:opacity-50"
           >
             <X className="w-5 h-5" />
@@ -115,80 +125,89 @@ export const SyncProductsModal: React.FC<SyncProductsModalProps> = ({ isOpen, on
 
         {/* Content Body */}
         <div className="p-6 space-y-4 overflow-y-auto">
-          {/* API Info Callout */}
-          <div className="bg-slate-50 border border-slate-200 rounded-xl p-3.5 text-xs text-slate-600 space-y-1.5 font-mono">
-            <div className="flex items-center justify-between text-[11px] text-slate-500">
-              <span>ENDPOINT SPECIFICATION</span>
-              <span className="text-emerald-700 font-bold">LIVE API</span>
-            </div>
-            <div className="text-slate-800 font-semibold break-all">
-              <span className="text-blue-600 font-bold">GET</span> https://api.businesskoro.com/api/v1/storefront/products
-            </div>
-            <div className="text-[11px] text-slate-500">
-              Header: <span className="text-purple-700 font-bold">x-api-key: YOUR_API_KEY</span>
-            </div>
-            <div className="text-[11px] text-slate-500 pt-1 border-t border-slate-200">
-              Maps: <span className="text-slate-700">name, description, images, suggestedPrice (as price), inStock, variants</span>
+          {/* Server Secret Status */}
+          <div
+            className={`rounded-xl p-3.5 border flex items-start gap-2.5 text-xs ${
+              serverConfigured
+                ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                : 'bg-amber-50 border-amber-200 text-amber-900'
+            }`}
+          >
+            {serverConfigured ? (
+              <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+            ) : (
+              <ShieldAlert className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+            )}
+            <div className="space-y-0.5">
+              <div className="font-bold">
+                {serverConfigured === null
+                  ? 'Checking server connection...'
+                  : serverConfigured
+                  ? 'Server API Key Connected (BUSINESSKORO_API_KEY)'
+                  : 'Server Secret Missing: BUSINESSKORO_API_KEY'}
+              </div>
+              <p className="text-[11px] opacity-90">
+                {serverConfigured
+                  ? 'Requests run securely through the server proxy. API credentials never reach the browser.'
+                  : 'Set BUSINESSKORO_API_KEY in AI Studio Secrets so product import and automatic stock sync can authenticate securely.'}
+              </p>
             </div>
           </div>
 
-          <form onSubmit={handleStartSync} className="space-y-4">
-            {/* API Key */}
-            <div>
-              <label className="block text-xs font-bold text-gray-700 mb-1.5 flex items-center justify-between">
-                <span className="flex items-center gap-1.5">
-                  <Key className="w-3.5 h-3.5 text-amber-500" />
-                  <span>BusinessKoro API Key (x-api-key) *</span>
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setShowKey(!showKey)}
-                  className="text-[11px] text-blue-600 hover:underline cursor-pointer flex items-center gap-1"
-                >
-                  {showKey ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
-                  <span>{showKey ? 'Hide' : 'Show'}</span>
-                </button>
-              </label>
-              <div className="relative">
-                <input
-                  type={showKey ? 'text' : 'password'}
-                  required
-                  value={apiKey}
-                  onChange={e => setApiKey(e.target.value)}
-                  placeholder="Paste your BusinessKoro x-api-key here..."
-                  className="w-full px-3.5 py-2.5 text-xs bg-white border border-gray-300 rounded-xl focus:ring-2 focus:ring-emerald-500 focus:outline-none font-mono text-gray-900"
-                />
+          {/* Quick Stock-Only Sync */}
+          <div className="bg-slate-50 border border-slate-200 rounded-xl p-4 space-y-3">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h4 className="text-xs font-bold text-slate-900 flex items-center gap-1.5">
+                  <Activity className="w-3.5 h-3.5 text-emerald-600" />
+                  <span>Sync Matching Stock Only (Recommended)</span>
+                </h4>
+                <p className="text-[11px] text-slate-600 mt-0.5">
+                  Matches existing products by ID, SKU, or exact title and updates only stock status without changing your prices, images, or descriptions.
+                </p>
               </div>
-              <p className="text-[11px] text-gray-500 mt-1">
-                Your key is securely saved in your local browser session for future 1-click syncs.
-              </p>
             </div>
+            <button
+              type="button"
+              onClick={handleStockOnlySync}
+              disabled={busy || serverConfigured === false}
+              className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl transition-colors cursor-pointer disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${isStockSyncing ? 'animate-spin' : ''}`} />
+              <span>{isStockSyncing ? 'Syncing Matching Stock...' : 'Sync Matching Stock Now'}</span>
+            </button>
+          </div>
 
-            {/* Target Category */}
+          {/* Catalog Import Form */}
+          <form onSubmit={handleFullImportSync} className="space-y-4 pt-2 border-t border-gray-100">
             <div>
               <label className="block text-xs font-bold text-gray-700 mb-1.5 flex items-center gap-1.5">
                 <Layers className="w-3.5 h-3.5 text-blue-500" />
-                <span>Assign to Department / Category:</span>
+                <span>Category for Newly Imported Products:</span>
               </label>
               <select
                 value={targetCategory}
-                onChange={e => setTargetCategory(e.target.value)}
+                onChange={(e) => setTargetCategory(e.target.value)}
                 className="w-full px-3.5 py-2 text-xs bg-white border border-gray-300 rounded-xl focus:ring-2 focus:ring-blue-500 focus:outline-none text-gray-800"
               >
-                {categories.map(cat => (
+                {categories.map((cat) => (
                   <option key={cat.id} value={cat.id}>
                     {cat.name}
                   </option>
                 ))}
               </select>
+              <p className="text-[11px] text-gray-500 mt-1">
+                Existing matching products keep their custom category, price, images, and descriptions — only stock is refreshed.
+              </p>
             </div>
 
-            {/* Progress indicator */}
             {progress && (
               <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-3 space-y-1.5">
                 <div className="flex items-center justify-between text-xs font-bold text-emerald-800">
-                  <span>Saving products to Firestore...</span>
-                  <span>{progress.synced} / {progress.total}</span>
+                  <span>Syncing catalog to Firestore...</span>
+                  <span>
+                    {progress.synced} / {progress.total}
+                  </span>
                 </div>
                 <div className="w-full bg-emerald-200 rounded-full h-2 overflow-hidden">
                   <div
@@ -199,7 +218,6 @@ export const SyncProductsModal: React.FC<SyncProductsModalProps> = ({ isOpen, on
               </div>
             )}
 
-            {/* Result banner */}
             {syncResult && (
               <div
                 className={`p-3.5 rounded-xl border flex items-start gap-2.5 text-xs ${
@@ -215,14 +233,13 @@ export const SyncProductsModal: React.FC<SyncProductsModalProps> = ({ isOpen, on
                 )}
                 <div>
                   <div className="font-bold">
-                    {syncResult.success ? 'Sync Completed Successfully!' : 'Sync Notice'}
+                    {syncResult.success ? 'Sync Completed' : 'Sync Notice'}
                   </div>
                   <div className="text-[11px] mt-0.5">{syncResult.message}</div>
                 </div>
               </div>
             )}
 
-            {/* Action Buttons */}
             <div className="flex items-center justify-between pt-2 border-t border-gray-100">
               <button
                 type="button"
@@ -232,7 +249,7 @@ export const SyncProductsModal: React.FC<SyncProductsModalProps> = ({ isOpen, on
                 }}
                 className="text-xs text-blue-600 hover:text-blue-800 font-bold flex items-center gap-1 cursor-pointer"
               >
-                <span>Advanced Importer</span>
+                <span>Open Importer & Auto-Sync</span>
                 <ArrowRight className="w-3.5 h-3.5" />
               </button>
 
@@ -240,18 +257,18 @@ export const SyncProductsModal: React.FC<SyncProductsModalProps> = ({ isOpen, on
                 <button
                   type="button"
                   onClick={onClose}
-                  disabled={isSyncing}
+                  disabled={busy}
                   className="px-4 py-2 text-xs font-bold text-gray-600 hover:bg-gray-100 rounded-xl transition-colors cursor-pointer disabled:opacity-50"
                 >
                   {syncResult?.success ? 'Done' : 'Cancel'}
                 </button>
                 <button
                   type="submit"
-                  disabled={isSyncing || !apiKey.trim()}
-                  className="inline-flex items-center gap-2 px-5 py-2.5 text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl shadow-sm transition-all cursor-pointer disabled:opacity-50"
+                  disabled={busy || serverConfigured === false}
+                  className="inline-flex items-center gap-2 px-4 py-2 text-xs font-bold bg-slate-900 hover:bg-slate-800 text-white rounded-xl transition-colors cursor-pointer disabled:opacity-50"
                 >
                   <RefreshCw className={`w-3.5 h-3.5 ${isSyncing ? 'animate-spin' : ''}`} />
-                  <span>{isSyncing ? 'Syncing Products...' : 'Sync/Import Products'}</span>
+                  <span>{isSyncing ? 'Importing...' : 'Import New & Sync'}</span>
                 </button>
               </div>
             </div>
