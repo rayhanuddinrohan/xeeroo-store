@@ -312,8 +312,14 @@ export async function scrapeProductFromAnyUrl(targetUrl: string): Promise<Scrape
       }
     }, 15000);
 
+    const scrapeHeaders: Record<string, string> = {};
+    if (typeof window !== 'undefined') {
+      const { getFirebaseAuthHeaders } = await import('../lib/firebase');
+      Object.assign(scrapeHeaders, await getFirebaseAuthHeaders());
+    }
     const localResponse = await fetch(`/api/scrape-product?url=${encodeURIComponent(cleanUrl)}`, {
       signal: controller.signal,
+      headers: scrapeHeaders,
     });
     clearTimeout(timeoutId);
 

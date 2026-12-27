@@ -1,51 +1,280 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
-    // Health check ping
+    // 0. Global Default-Deny Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ============================================================
+    // Global Hardened Helper Primitives
+    // ============================================================
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function hasVerifiedEmail() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function userDocPath(uid) {
+      return /databases/$(database)/documents/users/$(uid);
+    }
+
+    // Bootstrapped owner admin (strictly enforces verified email to prevent spoofing)
+    function isBootstrappedAdmin() {
+      return hasVerifiedEmail() && request.auth.token.email == 'rayhanuddinrohan0@gmail.com';
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin() || (
+        isSignedIn() &&
+        exists(userDocPath(request.auth.uid)) &&
+        get(userDocPath(request.auth.uid)).data.role == 'admin'
+      );
+    }
+
+    function isStaff() {
+      return isAdmin() || (
+        isSignedIn() &&
+        exists(userDocPath(request.auth.uid)) &&
+        get(userDocPath(request.auth.uid)).data.role in ['moderator', 'staff']
+      );
+    }
+
+    function isOwnerId(userId) {
+      return isSignedIn() && (
+        request.auth.uid == userId ||
+        ('usr-fb-' + request.auth.uid) == userId ||
+        ('usr-g-' + request.auth.uid) == userId
+      );
+    }
+
+    function isValidOptString(val, maxLen) {
+      return val is string && val.size() <= maxLen;
+    }
+
+    function isValidProduct(data) {
+      return data.keys().hasAll(['id', 'title', 'price', 'stockQuantity']) &&
+        isValidOptString(data.id, 128) &&
+        isValidOptString(data.title, 300) &&
+        data.price is number && data.price >= 0 && data.price <= 100000000 &&
+        data.stockQuantity is number && data.stockQuantity >= 0 && data.stockQuantity <= 1000000 &&
+        (!('description' in data) || isValidOptString(data.description, 20000)) &&
+        (!('images' in data) || (data.images is list && data.images.size() <= 30));
+    }
+
+    function isValidCategory(data) {
+      return data.keys().hasAll(['id', 'name', 'slug']) &&
+        isValidOptString(data.id, 128) &&
+        isValidOptString(data.name, 160) &&
+        isValidOptString(data.slug, 160) &&
+        (!('description' in data) || isValidOptString(data.description, 2000));
+    }
+
+    function isValidBanner(data) {
+      return data.keys().hasAll(['id', 'title', 'imageUrl']) &&
+        isValidOptString(data.id, 128) &&
+        isValidOptString(data.title, 200) &&
+        isValidOptString(data.imageUrl, 2000) &&
+        (!('subtitle' in data) || isValidOptString(data.subtitle, 500));
+    }
+
+    function isValidOrderCreate(data) {
+      return data.keys().hasAll(['id', 'userId', 'status', 'totalAmount', 'items', 'shippingAddress']) &&
+        isValidOptString(data.id, 128) &&
+        isValidOptString(data.userId, 128) &&
+        data.status == 'pending' &&
+        data.totalAmount is number && data.totalAmount >= 0 && data.totalAmount <= 100000000 &&
+        data.items is list && data.items.size() > 0 && data.items.size() <= 100 &&
+        data.shippingAddress is map &&
+        (!('userEmail' in data) || isValidOptString(data.userEmail, 254)) &&
+        (!('isGuest' in data) || data.isGuest is bool);
+    }
+
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['id', 'email', 'fullName', 'role']) &&
+        isValidOptString(data.id, 128) &&
+        isValidOptString(data.email, 254) &&
+        isValidOptString(data.fullName, 160) &&
+        data.role in ['customer', 'moderator', 'admin'] &&
+        // Strictly block storing plaintext passwords in Firestore
+        !('password' in data) &&
+        (!('phone' in data) || isValidOptString(data.phone, 40)) &&
+        (!('avatarUrl' in data) || isValidOptString(data.avatarUrl, 2000)) &&
+        (!('passwordHash' in data) || isValidOptString(data.passwordHash, 256));
+    }
+
+    function isValidNotification(data) {
+      return data.keys().hasAll(['id', 'title', 'message']) &&
+        isValidOptString(data.id, 128) &&
+        isValidOptString(data.title, 200) &&
+        isValidOptString(data.message, 2000);
+    }
+
+    // ============================================================
+    // 1. Health Check Ping (Admin Only)
+    // ============================================================
     match /_health/{pingId} {
-      allow read, write: if true;
+      allow get, create, update: if isAdmin() && isValidId(pingId);
+      allow list, delete: if false;
     }
 
-    // Products collection: public read, allow write for store managers / admin
+    // ============================================================
+    // 2. Public Catalog: Products, Categories, Banners
+    //    (Public read; Staff/Admin write only)
+    // ============================================================
     match /products/{productId} {
-      allow read: if true;
-      allow write: if true;
+      allow get, list: if true;
+      allow create: if isStaff() && isValidId(productId) && isValidProduct(incoming());
+      allow update: if isStaff() && isValidId(productId) && isValidProduct(incoming());
+      allow delete: if isStaff() && isValidId(productId);
     }
 
-    // Categories: public read, write for store managers
     match /categories/{categoryId} {
-      allow read: if true;
-      allow write: if true;
+      allow get, list: if true;
+      allow create: if isStaff() && isValidId(categoryId) && isValidCategory(incoming());
+      allow update: if isStaff() && isValidId(categoryId) && isValidCategory(incoming());
+      allow delete: if isStaff() && isValidId(categoryId);
     }
 
-    // Orders: public create, read/update
-    match /orders/{orderId} {
-      allow read, write: if true;
-    }
-
-    // Users & Customers: allow read/write
-    match /users/{userId} {
-      allow read, write: if true;
-    }
-
-    match /customers/{customerId} {
-      allow read, write: if true;
-    }
-
-    // Banners: public read, write for admin
     match /banners/{bannerId} {
-      allow read: if true;
-      allow write: if true;
+      allow get, list: if true;
+      allow create: if isStaff() && isValidId(bannerId) && isValidBanner(incoming());
+      allow update: if isStaff() && isValidId(bannerId) && isValidBanner(incoming());
+      allow delete: if isStaff() && isValidId(bannerId);
     }
 
-    // Real-time Notifications: allow read, write
+    // ============================================================
+    // 3. Orders (Owner & Staff Isolation; Status Locked on Create)
+    // ============================================================
+    match /orders/{orderId} {
+      allow get: if isStaff() || (
+        isSignedIn() && (
+          isOwnerId(existing().userId) ||
+          (hasVerifiedEmail() && existing().userEmail == request.auth.token.email)
+        )
+      );
+      allow list: if isStaff() || (
+        isSignedIn() && (
+          existing().userId == request.auth.uid ||
+          existing().userId == ('usr-fb-' + request.auth.uid) ||
+          existing().userId == ('usr-g-' + request.auth.uid) ||
+          (hasVerifiedEmail() && existing().userEmail == request.auth.token.email)
+        )
+      );
+      allow create: if isValidId(orderId) &&
+        isValidOrderCreate(incoming()) &&
+        (
+          incoming().isGuest == true ||
+          incoming().userId == 'guest' ||
+          isOwnerId(incoming().userId) ||
+          isStaff()
+        );
+      allow update: if isStaff() && isValidId(orderId) &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'status', 'updatedAt', 'paymentDetails', 'paymentMethod', 'trackingNumber', 'businessKoroOrderId', 'notes'
+        ]);
+      allow delete: if isAdmin() && isValidId(orderId);
+    }
+
+    // ============================================================
+    // 4. Users (Strict PII Isolation, Zero Privilege Escalation, No Plaintext Passwords)
+    // ============================================================
+    match /users/{userId} {
+      allow get: if isOwnerId(userId) || isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(userId) &&
+        isValidUserProfile(incoming()) && (
+          isAdmin() ||
+          (isOwnerId(userId) && incoming().role == 'customer' && incoming().isBanned == false)
+        );
+      allow update: if isValidId(userId) &&
+        isValidUserProfile(incoming()) && (
+          isAdmin() ||
+          (
+            isOwnerId(userId) &&
+            incoming().role == existing().role &&
+            incoming().isBanned == existing().isBanned &&
+            incoming().approvalStatus == existing().approvalStatus &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'fullName', 'phone', 'gender', 'avatarUrl', 'address', 'updatedAt', 'passwordHash'
+            ])
+          )
+        );
+      allow delete: if isAdmin() && isValidId(userId);
+    }
+
+    // ============================================================
+    // 5. Customers (Same Strict PII Isolation as Users)
+    // ============================================================
+    match /customers/{customerId} {
+      allow get: if isOwnerId(customerId) || isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(customerId) &&
+        isValidUserProfile(incoming()) && (
+          isAdmin() ||
+          (isOwnerId(customerId) && incoming().role == 'customer' && incoming().isBanned == false)
+        );
+      allow update: if isValidId(customerId) &&
+        isValidUserProfile(incoming()) && (
+          isAdmin() ||
+          (
+            isOwnerId(customerId) &&
+            incoming().role == existing().role &&
+            incoming().isBanned == existing().isBanned &&
+            incoming().approvalStatus == existing().approvalStatus &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'fullName', 'phone', 'gender', 'avatarUrl', 'address', 'updatedAt', 'passwordHash'
+            ])
+          )
+        );
+      allow delete: if isAdmin() && isValidId(customerId);
+    }
+
+    // ============================================================
+    // 6. Notifications (Recipient & Staff Scoped)
+    // ============================================================
     match /notifications/{notificationId} {
-      allow read, write: if true;
+      allow get, list: if isStaff() || (
+        isSignedIn() && (
+          existing().userId == request.auth.uid ||
+          existing().userId == ('usr-fb-' + request.auth.uid) ||
+          existing().userId == ('usr-g-' + request.auth.uid) ||
+          (hasVerifiedEmail() && existing().userEmail == request.auth.token.email)
+        )
+      );
+      allow create: if isValidId(notificationId) && isValidNotification(incoming()) && (isSignedIn() || isStaff());
+      allow update: if isValidId(notificationId) && (
+        isStaff() || (
+          isSignedIn() &&
+          isOwnerId(existing().userId) &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['isRead']) &&
+          incoming().isRead is bool
+        )
+      );
+      allow delete: if isAdmin() && isValidId(notificationId);
     }
 
-    // Store Settings (Telegram Bot alerts, Store config): allow read, write
+    // ============================================================
+    // 7. Store Settings (Admin Only; public read strictly for non-secret checkout toggle)
+    // ============================================================
     match /settings/{settingId} {
-      allow read, write: if true;
+      allow get: if settingId == 'checkout' || isAdmin();
+      allow list: if isAdmin();
+      allow create, update, delete: if isAdmin() && isValidId(settingId);
     }
   }
 }

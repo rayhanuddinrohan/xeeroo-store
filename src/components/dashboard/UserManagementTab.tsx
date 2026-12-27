@@ -158,19 +158,8 @@ export const UserManagementTab: React.FC = () => {
                 </div>
               </div>
 
-              {/* Role Change Control & Switch Test for Staff */}
+              {/* Role Change Control for Staff */}
               <div className="flex items-center gap-2 self-end sm:self-center">
-                {member.id !== currentUser?.id && (
-                  <button
-                    type="button"
-                    onClick={() => setUserById(member.id)}
-                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-semibold text-gray-700 bg-gray-100 hover:bg-gray-200 rounded-lg transition-colors cursor-pointer"
-                    title={`Test dashboard as ${member.fullName} (${member.role})`}
-                  >
-                    <LogIn className="w-3 h-3 text-blue-600" />
-                    <span>Test Access</span>
-                  </button>
-                )}
                 <div className="flex items-center gap-2">
                   <span className="text-[11px] text-gray-500 font-medium">Role:</span>
                   <select
@@ -349,15 +338,6 @@ export const UserManagementTab: React.FC = () => {
                       {/* Actions */}
                       <td className="py-3.5 px-4 text-right">
                         <div className="flex items-center justify-end gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => setUserById(customer.id)}
-                            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-gray-200 bg-gray-50 hover:bg-gray-100 text-gray-700 font-semibold text-[11px] transition-colors cursor-pointer"
-                            title="Switch and test session as this user"
-                          >
-                            <LogIn className="w-3 h-3 text-blue-600" />
-                            <span className="hidden sm:inline">Test</span>
-                          </button>
                           {status !== 'approved' && (
                             <button
                               onClick={() => approveUser(customer.id)}

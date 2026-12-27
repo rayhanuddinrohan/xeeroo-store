@@ -14,6 +14,7 @@ import {
 } from '../../services/productImportService';
 import {
   DEFAULT_BUSINESSKORO_SYNC_CONFIG,
+  getFirebaseAuthHeaders,
   saveFirestoreBusinessKoroSyncConfig,
   subscribeToFirestoreBusinessKoroSyncConfig,
 } from '../../lib/firebase';
@@ -237,11 +238,8 @@ export const ProductImportTab: React.FC = () => {
     setBkError(null);
 
     try {
-      const res = await fetch('/api/businesskoro/products', {
-        headers: {
-          Accept: 'application/json',
-        },
-      });
+      const headers = await getFirebaseAuthHeaders({ Accept: 'application/json' });
+      const res = await fetch('/api/businesskoro/products', { headers });
       const rawText = await res.text();
       let json: any = null;
       try {
@@ -504,9 +502,10 @@ export const ProductImportTab: React.FC = () => {
     setImportedPreviews([]);
 
     try {
-      // Use proxy endpoint to bypass CORS
+      // Use authenticated server-side proxy endpoint with SSRF protection
       const proxyUrl = `/api/proxy-fetch?url=${encodeURIComponent(url.trim())}`;
-      const response = await fetch(proxyUrl);
+      const headers = await getFirebaseAuthHeaders({ Accept: 'application/json' });
+      const response = await fetch(proxyUrl, { headers });
       if (!response.ok) {
         throw new Error(`API responded with status: ${response.status} ${response.statusText}`);
       }

@@ -4,7 +4,7 @@
  */
 
 import { BusinessKoroStockSyncResult, Product } from '../types';
-import { fetchFirestoreProducts, saveFirestoreProduct } from '../lib/firebase';
+import { fetchFirestoreProducts, getFirebaseAuthHeaders, saveFirestoreProduct } from '../lib/firebase';
 import { doc, setDoc } from 'firebase/firestore';
 import { db } from '../lib/firebase';
 
@@ -70,12 +70,13 @@ export const triggerBusinessKoroStockSync = async (options?: {
   restockDefaultQty?: number;
   matchByTitle?: boolean;
 }): Promise<BusinessKoroStockSyncResult> => {
+  const headers = await getFirebaseAuthHeaders({
+    'Content-Type': 'application/json',
+    Accept: 'application/json',
+  });
   const res = await fetch('/api/businesskoro/sync-stock', {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Accept: 'application/json',
-    },
+    headers,
     body: JSON.stringify({
       ...(typeof options?.restockDefaultQty === 'number'
         ? { restockDefaultQty: options.restockDefaultQty }
@@ -117,9 +118,9 @@ export const fetchBusinessKoroProducts = async (
     query.set('origin', cleanOrigin);
   }
 
-  const headers: Record<string, string> = {
+  const headers: Record<string, string> = await getFirebaseAuthHeaders({
     Accept: 'application/json',
-  };
+  });
   const cleanKey = (apiKey || '').trim();
   if (cleanKey) {
     headers['x-api-key'] = cleanKey;

@@ -8,41 +8,391 @@ function productImporterPlugin(): Plugin {
   return {
     name: 'product-importer-api',
     configureServer(server) {
-      // 1. Scrape Single Product from any Website URL
-      server.middlewares.use('/api/scrape-product', async (req, res) => {
-        res.setHeader('Content-Type', 'application/json');
-        res.setHeader('Access-Control-Allow-Origin', '*');
-        res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-        res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+      // ============================================================
+      // Global Security Middleware & Helpers
+      // ============================================================
+      const rateLimitBuckets = new Map<string, number[]>();
+
+      const getClientIp = (req: any): string => {
+        const xff = req.headers['x-forwarded-for'];
+        if (typeof xff === 'string' && xff.trim()) {
+          return xff.split(',')[0].trim();
+        }
+        return req.socket?.remoteAddress || 'unknown';
+      };
+
+      const checkRateLimit = (
+        req: any,
+        res: any,
+        bucket: string,
+        maxRequests: number,
+        windowMs: number
+      ): boolean => {
+        const ip = getClientIp(req);
+        const key = `${bucket}:${ip}`;
+        const now = Date.now();
+        const history = (rateLimitBuckets.get(key) || []).filter((ts) => now - ts < windowMs);
+        if (history.length >= maxRequests) {
+          const retryAfterSec = Math.max(1, Math.ceil((windowMs - (now - history[0])) / 1000));
+          res.statusCode = 429;
+          res.setHeader('Retry-After', String(retryAfterSec));
+          res.setHeader('Content-Type', 'application/json');
+          res.end(
+            JSON.stringify({
+              success: false,
+              error: 'Too many requests. Please slow down and try again later.',
+            })
+          );
+          return false;
+        }
+        history.push(now);
+        rateLimitBuckets.set(key, history);
+        if (rateLimitBuckets.size > 2000) {
+          for (const [k, list] of rateLimitBuckets.entries()) {
+            const fresh = list.filter((ts) => now - ts < windowMs);
+            if (fresh.length === 0) rateLimitBuckets.delete(k);
+            else rateLimitBuckets.set(k, fresh);
+          }
+        }
+        return true;
+      };
+
+      const applySecurityHeaders = (res: any) => {
+        res.removeHeader?.('X-Powered-By');
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+        res.setHeader('X-XSS-Protection', '1; mode=block');
+        res.setHeader(
+          'Permissions-Policy',
+          'camera=(), microphone=(), geolocation=(), payment=(), usb=()'
+        );
+        res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
+        // Compatible with AI Studio iframe preview while preventing arbitrary clickjacking
+        res.setHeader(
+          'Content-Security-Policy',
+          "frame-ancestors 'self' https://*.google.com https://*.googleapis.com https://*.run.app https://aistudio.google.com; object-src 'none'; base-uri 'self';"
+        );
+      };
+
+      const isAllowedOrigin = (originHeader: string | undefined, hostHeader: string | undefined): boolean => {
+        if (!originHeader) return true; // same-origin navigation / curl without Origin
+        try {
+          const parsed = new URL(originHeader);
+          const originHost = parsed.host.toLowerCase();
+          if (hostHeader && originHost === hostHeader.toLowerCase()) return true;
+          if (process.env.APP_URL) {
+            try {
+              if (new URL(process.env.APP_URL).host.toLowerCase() === originHost) return true;
+            } catch {
+              // ignore malformed APP_URL
+            }
+          }
+          const hostname = parsed.hostname.toLowerCase();
+          if (hostname === 'localhost' || hostname === '127.0.0.1') return true;
+          if (hostname.endsWith('.run.app')) return true;
+          return false;
+        } catch {
+          return false;
+        }
+      };
+
+      const applySecureCors = (
+        req: any,
+        res: any,
+        methods: string,
+        allowedHeaders = 'Content-Type, Authorization'
+      ): boolean => {
+        const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+        const host = typeof req.headers.host === 'string' ? req.headers.host : undefined;
+        res.setHeader('Vary', 'Origin');
+        if (origin && isAllowedOrigin(origin, host)) {
+          res.setHeader('Access-Control-Allow-Origin', origin);
+          res.setHeader('Access-Control-Allow-Credentials', 'true');
+        }
+        res.setHeader('Access-Control-Allow-Methods', methods);
+        res.setHeader('Access-Control-Allow-Headers', allowedHeaders);
 
         if (req.method === 'OPTIONS') {
-          res.statusCode = 200;
+          res.statusCode = origin && !isAllowedOrigin(origin, host) ? 403 : 204;
           res.end();
-          return;
+          return false;
+        }
+        if (origin && !isAllowedOrigin(origin, host)) {
+          res.statusCode = 403;
+          res.setHeader('Content-Type', 'application/json');
+          res.end(JSON.stringify({ success: false, error: 'Cross-origin request blocked by CORS policy.' }));
+          return false;
+        }
+        return true;
+      };
+
+      const readJsonBody = async (req: any, maxBytes = 1024 * 1024): Promise<Record<string, any>> => {
+        const buffers: Buffer[] = [];
+        let total = 0;
+        for await (const chunk of req) {
+          const buf = Buffer.from(chunk);
+          total += buf.length;
+          if (total > maxBytes) {
+            const err: any = new Error('Payload too large.');
+            err.statusCode = 413;
+            throw err;
+          }
+          buffers.push(buf);
+        }
+        const raw = Buffer.concat(buffers).toString('utf-8').trim();
+        if (!raw) return {};
+        return JSON.parse(raw);
+      };
+
+      const isPrivateOrLoopbackHost = (hostname: string): boolean => {
+        const h = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+        if (
+          !h ||
+          h === 'localhost' ||
+          h === '0.0.0.0' ||
+          h === '::1' ||
+          h === '::' ||
+          h.endsWith('.local') ||
+          h.endsWith('.internal') ||
+          h.endsWith('.localhost')
+        ) {
+          return true;
+        }
+        // IPv4 private / loopback / link-local / metadata ranges
+        const ipv4 = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+        if (ipv4) {
+          const [a, b] = [Number(ipv4[1]), Number(ipv4[2])];
+          if (a === 10 || a === 127 || a === 0) return true;
+          if (a === 169 && b === 254) return true; // Cloud metadata 169.254.169.254
+          if (a === 172 && b >= 16 && b <= 31) return true;
+          if (a === 192 && b === 168) return true;
+          if (a === 100 && b >= 64 && b <= 127) return true;
+        }
+        // IPv6 ULA / link-local / mapped IPv4
+        if (h.startsWith('fc') || h.startsWith('fd') || h.startsWith('fe80') || h.startsWith('::ffff:')) {
+          return true;
+        }
+        return false;
+      };
+
+      const assertSafeExternalUrl = (rawUrl: string): string => {
+        let parsed: URL;
+        try {
+          parsed = new URL(rawUrl.trim());
+        } catch {
+          const err: any = new Error('Invalid URL format.');
+          err.statusCode = 400;
+          throw err;
+        }
+        if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+          const err: any = new Error('Only http:// and https:// URLs are allowed.');
+          err.statusCode = 400;
+          throw err;
+        }
+        if (parsed.username || parsed.password) {
+          const err: any = new Error('URLs containing embedded credentials are not allowed.');
+          err.statusCode = 400;
+          throw err;
+        }
+        if (isPrivateOrLoopbackHost(parsed.hostname)) {
+          const err: any = new Error('Access to internal, loopback, or private network addresses is blocked.');
+          err.statusCode = 403;
+          throw err;
+        }
+        return parsed.toString();
+      };
+
+      const assertSafeMongoUri = (rawUri: string): string => {
+        const trimmed = rawUri.trim();
+        if (!/^mongodb(\+srv)?:\/\//i.test(trimmed)) {
+          const err: any = new Error('Only mongodb:// or mongodb+srv:// connection URIs are allowed.');
+          err.statusCode = 400;
+          throw err;
+        }
+        const hostPart = trimmed.replace(/^mongodb(\+srv)?:\/\//i, '').split('/')[0].split('?')[0];
+        const hosts = (hostPart.includes('@') ? hostPart.split('@').pop() || '' : hostPart).split(',');
+        for (const h of hosts) {
+          const hostname = h.split(':')[0].trim();
+          if (isPrivateOrLoopbackHost(hostname)) {
+            const err: any = new Error('Private or loopback MongoDB hosts are blocked.');
+            err.statusCode = 403;
+            throw err;
+          }
+        }
+        return trimmed;
+      };
+
+      let cachedFirebaseConfig: any = null;
+      const loadFirebaseConfig = async () => {
+        if (cachedFirebaseConfig) return cachedFirebaseConfig;
+        const fs = await import('node:fs');
+        const cfgPath = path.resolve('firebase-applet-config.json');
+        if (!fs.existsSync(cfgPath)) return null;
+        cachedFirebaseConfig = JSON.parse(fs.readFileSync(cfgPath, 'utf-8'));
+        return cachedFirebaseConfig;
+      };
+
+      // Verifies Firebase ID token via Identity Toolkit and checks Firestore role for admin/staff routes
+      const requireFirebaseRole = async (
+        req: any,
+        res: any,
+        allowedRoles: Array<'admin' | 'moderator'> = ['admin', 'moderator']
+      ): Promise<{ uid: string; email: string; role: string } | null> => {
+        const authHeader = req.headers.authorization;
+        const token =
+          typeof authHeader === 'string' && authHeader.startsWith('Bearer ')
+            ? authHeader.slice(7).trim()
+            : '';
+
+        if (!token) {
+          res.statusCode = 401;
+          res.setHeader('Content-Type', 'application/json');
+          res.end(
+            JSON.stringify({
+              success: false,
+              error: 'Authentication required. Please sign in as an authorized administrator.',
+            })
+          );
+          return null;
         }
 
         try {
-          const urlObj = new URL(req.url || '', `http://${req.headers.host}`);
+          const cfg = await loadFirebaseConfig();
+          if (!cfg?.apiKey) {
+            res.statusCode = 500;
+            res.end(JSON.stringify({ success: false, error: 'Authentication service is not configured.' }));
+            return null;
+          }
+
+          const lookupRes = await fetch(
+            `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(cfg.apiKey)}`,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ idToken: token }),
+            }
+          );
+          if (!lookupRes.ok) {
+            res.statusCode = 401;
+            res.setHeader('Content-Type', 'application/json');
+            res.end(JSON.stringify({ success: false, error: 'Invalid or expired authentication token.' }));
+            return null;
+          }
+          const lookupData: any = await lookupRes.json();
+          const account = lookupData?.users?.[0];
+          if (!account?.localId) {
+            res.statusCode = 401;
+            res.end(JSON.stringify({ success: false, error: 'Invalid user session.' }));
+            return null;
+          }
+
+          const uid = String(account.localId);
+          const email = String(account.email || '').toLowerCase().trim();
+
+          // Check role in Firestore using the caller's verified Firebase ID token
+          const dbId = cfg.firestoreDatabaseId || '(default)';
+          const baseFsUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(cfg.projectId)}/databases/${encodeURIComponent(dbId)}/documents`;
+
+          let resolvedRole = 'customer';
+          const directRes = await fetch(`${baseFsUrl}/users/${encodeURIComponent(uid)}`, {
+            headers: { Authorization: `Bearer ${token}` },
+          });
+          if (directRes.ok) {
+            const docJson: any = await directRes.json();
+            const r = docJson?.fields?.role?.stringValue?.toLowerCase();
+            if (r === 'admin' || r === 'super_admin' || r === 'owner') resolvedRole = 'admin';
+            else if (r === 'moderator' || r === 'staff') resolvedRole = 'moderator';
+          } else if (email) {
+            // Fallback query by email for legacy doc IDs
+            const queryRes = await fetch(`${baseFsUrl}:runQuery`, {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${token}`,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({
+                structuredQuery: {
+                  from: [{ collectionId: 'users' }],
+                  where: {
+                    fieldFilter: {
+                      field: { fieldPath: 'email' },
+                      op: 'EQUAL',
+                      value: { stringValue: email },
+                    },
+                  },
+                  limit: 1,
+                },
+              }),
+            });
+            if (queryRes.ok) {
+              const rows: any = await queryRes.json();
+              const fields = rows?.[0]?.document?.fields;
+              const r = fields?.role?.stringValue?.toLowerCase();
+              if (r === 'admin' || r === 'super_admin' || r === 'owner') resolvedRole = 'admin';
+              else if (r === 'moderator' || r === 'staff') resolvedRole = 'moderator';
+            }
+          }
+
+          if (!allowedRoles.includes(resolvedRole as 'admin' | 'moderator')) {
+            res.statusCode = 403;
+            res.setHeader('Content-Type', 'application/json');
+            res.end(
+              JSON.stringify({
+                success: false,
+                error: 'Forbidden: Administrator permissions are required for this endpoint.',
+              })
+            );
+            return null;
+          }
+
+          return { uid, email, role: resolvedRole };
+        } catch {
+          res.statusCode = 401;
+          res.setHeader('Content-Type', 'application/json');
+          res.end(JSON.stringify({ success: false, error: 'Authentication verification failed.' }));
+          return null;
+        }
+      };
+
+      // Attach global security headers to every HTTP response
+      server.middlewares.use((_req, res, next) => {
+        applySecurityHeaders(res);
+        next();
+      });
+
+      // 1. Scrape Single Product from any Website URL (Auth + SSRF + Rate Limit protected)
+      server.middlewares.use('/api/scrape-product', async (req, res) => {
+        res.setHeader('Content-Type', 'application/json');
+        if (!applySecureCors(req, res, 'GET, POST, OPTIONS', 'Content-Type, Authorization')) return;
+        if (!checkRateLimit(req, res, 'scrape', 20, 60 * 1000)) return;
+        if (!(await requireFirebaseRole(req, res, ['admin', 'moderator']))) return;
+
+        try {
+          const urlObj = new URL(req.url || '', `http://${req.headers.host || 'localhost'}`);
           let targetUrl = urlObj.searchParams.get('url');
 
           if (!targetUrl && req.method === 'POST') {
-            // Read body
-            const buffers: Buffer[] = [];
-            for await (const chunk of req) {
-              buffers.push(Buffer.from(chunk));
-            }
-            const bodyStr = Buffer.concat(buffers).toString('utf-8');
             try {
-              const parsed = JSON.parse(bodyStr);
-              targetUrl = parsed.url;
-            } catch {
-              // ignore
+              const parsed = await readJsonBody(req, 64 * 1024);
+              targetUrl = typeof parsed.url === 'string' ? parsed.url : null;
+            } catch (e: any) {
+              res.statusCode = e?.statusCode || 400;
+              res.end(JSON.stringify({ success: false, error: e?.message || 'Invalid JSON body.' }));
+              return;
             }
           }
 
           if (!targetUrl) {
             res.statusCode = 400;
             res.end(JSON.stringify({ success: false, error: 'Missing "url" parameter.' }));
+            return;
+          }
+
+          try {
+            targetUrl = assertSafeExternalUrl(targetUrl);
+          } catch (ssrfErr: any) {
+            res.statusCode = ssrfErr?.statusCode || 400;
+            res.end(JSON.stringify({ success: false, error: ssrfErr?.message || 'Blocked URL.' }));
             return;
           }
 
@@ -394,68 +744,57 @@ function productImporterPlugin(): Plugin {
         }
       });
 
-      // 2. Proxy Fetch for External REST APIs (Shopify, WooCommerce, FakeStore, etc.)
+      // 2. Proxy Fetch for External REST APIs (Auth + SSRF + Rate Limit protected)
       server.middlewares.use('/api/proxy-fetch', async (req, res) => {
         res.setHeader('Content-Type', 'application/json');
-        res.setHeader('Access-Control-Allow-Origin', '*');
-        res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-        res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
-
-        if (req.method === 'OPTIONS') {
-          res.statusCode = 200;
-          res.end();
-          return;
-        }
+        if (!applySecureCors(req, res, 'GET, POST, OPTIONS', 'Content-Type, Authorization')) return;
+        if (!checkRateLimit(req, res, 'proxy', 30, 60 * 1000)) return;
+        if (!(await requireFirebaseRole(req, res, ['admin', 'moderator']))) return;
 
         try {
-          const urlObj = new URL(req.url || '', `http://${req.headers.host}`);
-          const targetUrl = urlObj.searchParams.get('url');
+          const urlObj = new URL(req.url || '', `http://${req.headers.host || 'localhost'}`);
+          const rawTargetUrl = urlObj.searchParams.get('url');
 
-          if (!targetUrl) {
+          if (!rawTargetUrl) {
             res.statusCode = 400;
             res.end(JSON.stringify({ success: false, error: 'Missing "url" parameter.' }));
             return;
           }
 
+          let targetUrl: string;
+          try {
+            targetUrl = assertSafeExternalUrl(rawTargetUrl);
+          } catch (ssrfErr: any) {
+            res.statusCode = ssrfErr?.statusCode || 400;
+            res.end(JSON.stringify({ success: false, error: ssrfErr?.message || 'Blocked URL.' }));
+            return;
+          }
+
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), 15000);
           const response = await fetch(targetUrl, {
+            signal: controller.signal,
+            redirect: 'manual',
             headers: {
               'User-Agent': 'XEEROO-Product-Importer/1.0',
               'Accept': 'application/json, text/plain, */*',
             },
-          });
+          }).finally(() => clearTimeout(timer));
 
           const data = await response.json();
           res.statusCode = response.status;
           res.end(JSON.stringify(data));
-        } catch (err: unknown) {
-          const error = err as { message?: string };
+        } catch {
           res.statusCode = 500;
-          res.end(JSON.stringify({ success: false, error: error.message || 'Proxy fetch failed.' }));
+          res.end(JSON.stringify({ success: false, error: 'Proxy fetch failed.' }));
         }
       });
 
-      // In-memory email dispatch logs for verification and testing
-      const emailDispatches: Array<{
-        id: string;
-        to: string;
-        subject: string;
-        otp?: string;
-        type?: string;
-        sentAt: string;
-      }> = [];
-
-      // 3. Email Dispatch Service (OTP & Password Reset notification)
+      // 3. Email Dispatch Service (Rate-limited, sanitized, never caches raw OTPs in logs)
       server.middlewares.use('/api/send-email', async (req, res) => {
         res.setHeader('Content-Type', 'application/json');
-        res.setHeader('Access-Control-Allow-Origin', '*');
-        res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
-        res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
-
-        if (req.method === 'OPTIONS') {
-          res.statusCode = 200;
-          res.end();
-          return;
-        }
+        if (!applySecureCors(req, res, 'POST, OPTIONS', 'Content-Type, Authorization')) return;
+        if (!checkRateLimit(req, res, 'email', 5, 60 * 1000)) return;
 
         if (req.method !== 'POST') {
           res.statusCode = 405;
@@ -464,32 +803,20 @@ function productImporterPlugin(): Plugin {
         }
 
         try {
-          const buffers: Buffer[] = [];
-          for await (const chunk of req) {
-            buffers.push(Buffer.from(chunk));
-          }
-          const body = JSON.parse(Buffer.concat(buffers).toString('utf-8'));
-          const { to, subject, otp, type } = body;
+          const body = await readJsonBody(req, 32 * 1024);
+          const to = String(body.to || '').replace(/[\r\n]/g, '').trim().toLowerCase();
+          const subject = String(body.subject || 'Security Verification Code')
+            .replace(/[\r\n]/g, '')
+            .trim()
+            .slice(0, 120);
 
-          if (!to) {
+          if (!to || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(to)) {
             res.statusCode = 400;
-            res.end(JSON.stringify({ success: false, error: 'Recipient "to" email is required.' }));
+            res.end(JSON.stringify({ success: false, error: 'A valid recipient email is required.' }));
             return;
           }
 
-          const logEntry = {
-            id: `email-${Date.now()}`,
-            to: String(to),
-            subject: String(subject || 'Security Verification Code'),
-            otp: otp ? String(otp) : undefined,
-            type: type || 'otp',
-            sentAt: new Date().toISOString(),
-          };
-
-          emailDispatches.unshift(logEntry);
-          if (emailDispatches.length > 30) emailDispatches.pop();
-
-          console.log(`[Email Dispatcher] Dispatched email to: ${to} | Subject: "${logEntry.subject}"`);
+          console.log(`[Email Dispatcher] Queued notification | Subject: "${subject}"`);
 
           res.statusCode = 200;
           res.end(JSON.stringify({
@@ -1099,7 +1426,8 @@ function productImporterPlugin(): Plugin {
       // 4a. Business Koro Server Configuration Status (never exposes the key itself)
       server.middlewares.use('/api/businesskoro/status', (req, res) => {
         res.setHeader('Content-Type', 'application/json');
-        res.setHeader('Access-Control-Allow-Origin', '*');
+        if (!applySecureCors(req, res, 'GET, OPTIONS', 'Content-Type, Authorization')) return;
+        if (!checkRateLimit(req, res, 'bk-status', 60, 60 * 1000)) return;
         const hasEnvKey = Boolean((process.env.BUSINESSKORO_API_KEY || '').trim());
         res.statusCode = 200;
         res.end(
@@ -1110,29 +1438,21 @@ function productImporterPlugin(): Plugin {
         );
       });
 
-      // 4b. Business Koro Auto Stock Sync (Matching Products Only)
+      // 4b. Business Koro Auto Stock Sync (Admin auth + rate limit + body cap)
       server.middlewares.use('/api/businesskoro/sync-stock', async (req, res) => {
         res.setHeader('Content-Type', 'application/json');
-        res.setHeader('Access-Control-Allow-Origin', '*');
-        res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
-        res.setHeader('Access-Control-Allow-Headers', 'Content-Type, x-api-key, x-origin');
-
-        if (req.method === 'OPTIONS') {
-          res.statusCode = 200;
-          res.end();
-          return;
-        }
+        if (!applySecureCors(req, res, 'POST, OPTIONS', 'Content-Type, Authorization, x-api-key, x-origin')) return;
+        if (!checkRateLimit(req, res, 'bk-sync', 10, 60 * 1000)) return;
+        if (!(await requireFirebaseRole(req, res, ['admin', 'moderator']))) return;
 
         try {
-          const buffers: Buffer[] = [];
-          for await (const chunk of req) {
-            buffers.push(Buffer.from(chunk));
-          }
           let body: Record<string, any> = {};
           try {
-            body = JSON.parse(Buffer.concat(buffers).toString('utf-8') || '{}');
-          } catch {
-            // ignore
+            body = await readJsonBody(req, 64 * 1024);
+          } catch (e: any) {
+            res.statusCode = e?.statusCode || 400;
+            res.end(JSON.stringify({ success: false, error: e?.message || 'Invalid JSON body.' }));
+            return;
           }
 
           const result = await runBusinessKoroStockSyncToFirestore({
@@ -1158,35 +1478,28 @@ function productImporterPlugin(): Plugin {
 
           res.statusCode = (result as any).success ? 200 : 400;
           res.end(JSON.stringify(result));
-        } catch (err: unknown) {
-          const error = err as { message?: string };
+        } catch {
           res.statusCode = 500;
           res.end(
             JSON.stringify({
               success: false,
-              error: error.message || 'BusinessKoro stock sync failed.',
+              error: 'BusinessKoro stock sync failed.',
             })
           );
         }
       });
 
-      // 4c. Business Koro API Integration: Product List
+      // 4c. Business Koro API Integration: Product List (Admin/Staff auth + rate limit)
       // GET https://api.businesskoro.com/api/v1/storefront/products
       server.middlewares.use('/api/businesskoro/products', async (req, res) => {
         res.setHeader('Content-Type', 'application/json');
-        res.setHeader('Access-Control-Allow-Origin', '*');
-        res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-        res.setHeader('Access-Control-Allow-Headers', 'Content-Type, x-api-key, Origin, x-origin');
-
-        if (req.method === 'OPTIONS') {
-          res.statusCode = 200;
-          res.end();
-          return;
-        }
+        if (!applySecureCors(req, res, 'GET, POST, OPTIONS', 'Content-Type, Authorization, x-api-key, Origin, x-origin')) return;
+        if (!checkRateLimit(req, res, 'bk-products', 20, 60 * 1000)) return;
+        if (!(await requireFirebaseRole(req, res, ['admin', 'moderator']))) return;
 
         try {
-          const urlObj = new URL(req.url || '', `http://${req.headers.host}`);
-          let candidateKey = (req.headers['x-api-key'] as string) || urlObj.searchParams.get('apiKey') || '';
+          const urlObj = new URL(req.url || '', `http://${req.headers.host || 'localhost'}`);
+          let candidateKey = (req.headers['x-api-key'] as string) || '';
           let originHeader = (req.headers['x-origin'] as string) || urlObj.searchParams.get('origin') || '';
 
           if (!candidateKey && req.method === 'POST') {
@@ -1223,23 +1536,17 @@ function productImporterPlugin(): Plugin {
         }
       });
 
-      // 5. Business Koro API Integration: Order Placement
+      // 5. Business Koro API Integration: Order Placement (Admin/Staff auth + rate limit)
       // POST https://api.businesskoro.com/api/v1/storefront/orders
       server.middlewares.use('/api/businesskoro/orders', async (req, res) => {
         res.setHeader('Content-Type', 'application/json');
-        res.setHeader('Access-Control-Allow-Origin', '*');
-        res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-        res.setHeader('Access-Control-Allow-Headers', 'Content-Type, x-api-key, Origin, x-origin');
-
-        if (req.method === 'OPTIONS') {
-          res.statusCode = 200;
-          res.end();
-          return;
-        }
+        if (!applySecureCors(req, res, 'GET, POST, OPTIONS', 'Content-Type, Authorization, x-api-key, Origin, x-origin')) return;
+        if (!checkRateLimit(req, res, 'bk-orders', 15, 60 * 1000)) return;
+        if (!(await requireFirebaseRole(req, res, ['admin', 'moderator']))) return;
 
         try {
-          const urlObj = new URL(req.url || '', `http://${req.headers.host}`);
-          let candidateKey = (req.headers['x-api-key'] as string) || urlObj.searchParams.get('apiKey') || '';
+          const urlObj = new URL(req.url || '', `http://${req.headers.host || 'localhost'}`);
+          let candidateKey = (req.headers['x-api-key'] as string) || '';
           let originHeader = (req.headers['x-origin'] as string) || urlObj.searchParams.get('origin') || '';
 
           // Read body
@@ -1299,23 +1606,17 @@ function productImporterPlugin(): Plugin {
         }
       });
 
-      // 6. Business Koro API Integration: Check Order Status
+      // 6. Business Koro API Integration: Check Order Status (Admin/Staff auth + rate limit)
       // GET https://api.businesskoro.com/api/v1/storefront/orders/{orderId}
       server.middlewares.use('/api/businesskoro/order-status', async (req, res) => {
         res.setHeader('Content-Type', 'application/json');
-        res.setHeader('Access-Control-Allow-Origin', '*');
-        res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
-        res.setHeader('Access-Control-Allow-Headers', 'Content-Type, x-api-key, Origin, x-origin');
-
-        if (req.method === 'OPTIONS') {
-          res.statusCode = 200;
-          res.end();
-          return;
-        }
+        if (!applySecureCors(req, res, 'GET, OPTIONS', 'Content-Type, Authorization, x-api-key, Origin, x-origin')) return;
+        if (!checkRateLimit(req, res, 'bk-status-check', 30, 60 * 1000)) return;
+        if (!(await requireFirebaseRole(req, res, ['admin', 'moderator']))) return;
 
         try {
-          const urlObj = new URL(req.url || '', `http://${req.headers.host}`);
-          const candidateKey = (req.headers['x-api-key'] as string) || urlObj.searchParams.get('apiKey') || '';
+          const urlObj = new URL(req.url || '', `http://${req.headers.host || 'localhost'}`);
+          const candidateKey = (req.headers['x-api-key'] as string) || '';
           const apiKey = resolveBusinessKoroApiKey(candidateKey);
           const orderId = urlObj.searchParams.get('orderId');
           const externalOrderId = urlObj.searchParams.get('externalOrderId');
@@ -1350,35 +1651,33 @@ function productImporterPlugin(): Plugin {
         }
       });
 
-      // 6. MongoDB Atlas Integration Endpoints
+      // 6. MongoDB Atlas Integration Endpoints (Strictly Admin-only + URI validation + rate limit)
       server.middlewares.use('/api/mongodb/test', async (req, res) => {
         res.setHeader('Content-Type', 'application/json');
-        res.setHeader('Access-Control-Allow-Origin', '*');
-        res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
-        res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
-
-        if (req.method === 'OPTIONS') {
-          res.statusCode = 200;
-          res.end();
-          return;
-        }
+        if (!applySecureCors(req, res, 'POST, OPTIONS', 'Content-Type, Authorization')) return;
+        if (!checkRateLimit(req, res, 'mongo', 10, 60 * 1000)) return;
+        if (!(await requireFirebaseRole(req, res, ['admin']))) return;
 
         try {
-          const buffers: Buffer[] = [];
-          for await (const chunk of req) {
-            buffers.push(Buffer.from(chunk));
-          }
-          const bodyStr = Buffer.concat(buffers).toString('utf-8');
-          const { connectionUri } = JSON.parse(bodyStr || '{}');
+          const { connectionUri } = await readJsonBody(req, 32 * 1024);
 
           if (!connectionUri || typeof connectionUri !== 'string' || !connectionUri.trim()) {
             res.statusCode = 400;
-            res.end(JSON.stringify({ success: false, error: 'MongoDB Connection URI প্রদান করা হয়নি (যেমন: mongodb+srv://...)' }));
+            res.end(JSON.stringify({ success: false, error: 'MongoDB Connection URI is required.' }));
+            return;
+          }
+
+          let safeUri: string;
+          try {
+            safeUri = assertSafeMongoUri(connectionUri);
+          } catch (uriErr: any) {
+            res.statusCode = uriErr?.statusCode || 400;
+            res.end(JSON.stringify({ success: false, error: uriErr?.message || 'Invalid MongoDB URI.' }));
             return;
           }
 
           const { MongoClient } = await import('mongodb');
-          const client = new MongoClient(connectionUri.trim(), {
+          const client = new MongoClient(safeUri, {
             serverSelectionTimeoutMS: 6000,
             connectTimeoutMS: 6000,
           });
@@ -1411,32 +1710,30 @@ function productImporterPlugin(): Plugin {
 
       server.middlewares.use('/api/mongodb/sync', async (req, res) => {
         res.setHeader('Content-Type', 'application/json');
-        res.setHeader('Access-Control-Allow-Origin', '*');
-        res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
-        res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
-
-        if (req.method === 'OPTIONS') {
-          res.statusCode = 200;
-          res.end();
-          return;
-        }
+        if (!applySecureCors(req, res, 'POST, OPTIONS', 'Content-Type, Authorization')) return;
+        if (!checkRateLimit(req, res, 'mongo', 10, 60 * 1000)) return;
+        if (!(await requireFirebaseRole(req, res, ['admin']))) return;
 
         try {
-          const buffers: Buffer[] = [];
-          for await (const chunk of req) {
-            buffers.push(Buffer.from(chunk));
-          }
-          const bodyStr = Buffer.concat(buffers).toString('utf-8');
-          const { connectionUri, data } = JSON.parse(bodyStr || '{}');
+          const { connectionUri, data } = await readJsonBody(req, 5 * 1024 * 1024);
 
-          if (!connectionUri) {
+          if (!connectionUri || typeof connectionUri !== 'string') {
             res.statusCode = 400;
             res.end(JSON.stringify({ success: false, error: 'Connection URI missing' }));
             return;
           }
 
+          let safeUri: string;
+          try {
+            safeUri = assertSafeMongoUri(connectionUri);
+          } catch (uriErr: any) {
+            res.statusCode = uriErr?.statusCode || 400;
+            res.end(JSON.stringify({ success: false, error: uriErr?.message || 'Invalid MongoDB URI.' }));
+            return;
+          }
+
           const { MongoClient } = await import('mongodb');
-          const client = new MongoClient(connectionUri.trim(), {
+          const client = new MongoClient(safeUri, {
             serverSelectionTimeoutMS: 8000,
           });
           await client.connect();
@@ -1495,32 +1792,30 @@ function productImporterPlugin(): Plugin {
 
       server.middlewares.use('/api/mongodb/pull', async (req, res) => {
         res.setHeader('Content-Type', 'application/json');
-        res.setHeader('Access-Control-Allow-Origin', '*');
-        res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
-        res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
-
-        if (req.method === 'OPTIONS') {
-          res.statusCode = 200;
-          res.end();
-          return;
-        }
+        if (!applySecureCors(req, res, 'POST, OPTIONS', 'Content-Type, Authorization')) return;
+        if (!checkRateLimit(req, res, 'mongo', 10, 60 * 1000)) return;
+        if (!(await requireFirebaseRole(req, res, ['admin']))) return;
 
         try {
-          const buffers: Buffer[] = [];
-          for await (const chunk of req) {
-            buffers.push(Buffer.from(chunk));
-          }
-          const bodyStr = Buffer.concat(buffers).toString('utf-8');
-          const { connectionUri } = JSON.parse(bodyStr || '{}');
+          const { connectionUri } = await readJsonBody(req, 32 * 1024);
 
-          if (!connectionUri) {
+          if (!connectionUri || typeof connectionUri !== 'string') {
             res.statusCode = 400;
             res.end(JSON.stringify({ success: false, error: 'Connection URI missing' }));
             return;
           }
 
+          let safeUri: string;
+          try {
+            safeUri = assertSafeMongoUri(connectionUri);
+          } catch (uriErr: any) {
+            res.statusCode = uriErr?.statusCode || 400;
+            res.end(JSON.stringify({ success: false, error: uriErr?.message || 'Invalid MongoDB URI.' }));
+            return;
+          }
+
           const { MongoClient } = await import('mongodb');
-          const client = new MongoClient(connectionUri.trim(), {
+          const client = new MongoClient(safeUri, {
             serverSelectionTimeoutMS: 8000,
           });
           await client.connect();
@@ -1548,25 +1843,15 @@ function productImporterPlugin(): Plugin {
         }
       });
 
-      // 7. Facebook Graph API Integration: Verify Page & Token
+      // 7. Facebook Graph API Integration: Verify Page & Token (Admin-only + rate limit)
       server.middlewares.use('/api/facebook/verify', async (req, res) => {
         res.setHeader('Content-Type', 'application/json');
-        res.setHeader('Access-Control-Allow-Origin', '*');
-        res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
-        res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
-
-        if (req.method === 'OPTIONS') {
-          res.statusCode = 200;
-          res.end();
-          return;
-        }
+        if (!applySecureCors(req, res, 'POST, OPTIONS', 'Content-Type, Authorization')) return;
+        if (!checkRateLimit(req, res, 'fb-verify', 15, 60 * 1000)) return;
+        if (!(await requireFirebaseRole(req, res, ['admin']))) return;
 
         try {
-          const buffers: Buffer[] = [];
-          for await (const chunk of req) {
-            buffers.push(Buffer.from(chunk));
-          }
-          const { pageId, accessToken } = JSON.parse(Buffer.concat(buffers).toString('utf-8') || '{}');
+          const { pageId, accessToken } = await readJsonBody(req, 32 * 1024);
 
           const envPageId = process.env.FACEBOOK_PAGE_ID || process.env.VITE_FACEBOOK_PAGE_ID || '103314657990315';
           const envToken = process.env.FACEBOOK_PAGE_ACCESS_TOKEN || process.env.VITE_FACEBOOK_PAGE_ACCESS_TOKEN || '';
@@ -1637,26 +1922,17 @@ function productImporterPlugin(): Plugin {
         }
       });
 
-      // 8. Facebook Graph API Integration: Publish Post (Photo with Caption)
+      // 8. Facebook Graph API Integration: Publish Post (Admin-only + rate limit)
       server.middlewares.use('/api/facebook/publish', async (req, res) => {
         res.setHeader('Content-Type', 'application/json');
-        res.setHeader('Access-Control-Allow-Origin', '*');
-        res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
-        res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
-
-        if (req.method === 'OPTIONS') {
-          res.statusCode = 200;
-          res.end();
-          return;
-        }
+        if (!applySecureCors(req, res, 'POST, OPTIONS', 'Content-Type, Authorization')) return;
+        if (!checkRateLimit(req, res, 'fb-publish', 15, 60 * 1000)) return;
+        if (!(await requireFirebaseRole(req, res, ['admin']))) return;
 
         try {
-          const buffers: Buffer[] = [];
-          for await (const chunk of req) {
-            buffers.push(Buffer.from(chunk));
-          }
-          const { pageId, accessToken, caption, imageUrl, productUrl, productTitle } = JSON.parse(
-            Buffer.concat(buffers).toString('utf-8') || '{}'
+          const { pageId, accessToken, caption, imageUrl, productUrl, productTitle } = await readJsonBody(
+            req,
+            256 * 1024
           );
 
           const envPageId = process.env.FACEBOOK_PAGE_ID || process.env.VITE_FACEBOOK_PAGE_ID || '103314657990315';
@@ -1804,10 +2080,9 @@ function productImporterPlugin(): Plugin {
       const startBackgroundFacebookAutoPoster = () => {
         const FALLBACK_PAGE_ID =
           process.env.FACEBOOK_PAGE_ID || process.env.VITE_FACEBOOK_PAGE_ID || '103314657990315';
+        // Read token strictly from server environment secret (never hardcode live tokens in source code)
         const FALLBACK_TOKEN =
-          process.env.FACEBOOK_PAGE_ACCESS_TOKEN ||
-          process.env.VITE_FACEBOOK_PAGE_ACCESS_TOKEN ||
-          'EAAUOWYLTVWEBS2A5cuOyKLvmzjVHuTU39ESakSrQImqX8vHxx9KmBTmrXbAZAPZChMBUGgIZCbfIZAQRfS7fbUCW3Px6ZBAsvOVECkfImh70Iw407IUBRdUpbyxFrpOLfugWDhBMw8aFd87bDYtAdbLcKK1hOXlftBEZAfeZCIoIZCwhb0LfpBnoGnqdm0xz10PTqSIZD';
+          process.env.FACEBOOK_PAGE_ACCESS_TOKEN || '';
         const DEFAULT_WEBSITE_URL =
           process.env.APP_URL ||
           'https://ais-pre-jaojjujai65chcukwocmss-455970953521.asia-southeast1.run.app';
@@ -2305,6 +2580,10 @@ export default defineConfig(() => {
       // HMR is disabled in AI Studio via DISABLE_HMR env var.
       hmr: process.env.DISABLE_HMR !== 'true',
       watch: process.env.DISABLE_HMR === 'true' ? null : {},
+    },
+    build: {
+      // Turn off source maps in production to avoid exposing original source code
+      sourcemap: false,
     },
   };
 });

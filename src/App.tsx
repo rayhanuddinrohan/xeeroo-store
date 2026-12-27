@@ -119,20 +119,69 @@ const AppContent: React.FC = () => {
 
         {viewMode === 'orders' && <OrderHistory />}
 
-        {viewMode === 'dashboard' && <DashboardLayout />}
+        {viewMode === 'dashboard' && (
+          currentUser && canAccessDashboard ? (
+            <DashboardLayout />
+          ) : (
+            <div className="max-w-md mx-auto my-16 bg-white rounded-2xl border border-gray-200 p-8 text-center shadow-xs space-y-4">
+              <div className="w-12 h-12 rounded-xl bg-slate-100 text-slate-600 flex items-center justify-center mx-auto">
+                <Shield className="w-6 h-6" />
+              </div>
+              <h2 className="text-base font-bold text-gray-900">Restricted Area</h2>
+              <p className="text-xs text-gray-500">
+                Please sign in with an authorized administrator account to continue.
+              </p>
+              <div className="flex items-center justify-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => openLoginModal()}
+                  className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold rounded-lg cursor-pointer"
+                >
+                  Sign In
+                </button>
+                <button
+                  type="button"
+                  onClick={() => navigateToStore()}
+                  className="px-4 py-2 bg-gray-100 hover:bg-gray-200 text-gray-700 text-xs font-semibold rounded-lg cursor-pointer"
+                >
+                  Return to Store
+                </button>
+              </div>
+            </div>
+          )
+        )}
 
         {viewMode === 'schema-docs' && (
-          <div>
-            <div className="mb-4">
+          currentUser?.role === 'admin' ? (
+            <div>
+              <div className="mb-4">
+                <button
+                  onClick={() => navigateToStore()}
+                  className="text-xs font-semibold text-gray-600 hover:text-gray-900 flex items-center gap-1 cursor-pointer"
+                >
+                  ← Return to Storefront
+                </button>
+              </div>
+              <SchemaDocsModal />
+            </div>
+          ) : (
+            <div className="max-w-md mx-auto my-16 bg-white rounded-2xl border border-gray-200 p-8 text-center shadow-xs space-y-4">
+              <div className="w-12 h-12 rounded-xl bg-slate-100 text-slate-600 flex items-center justify-center mx-auto">
+                <Shield className="w-6 h-6" />
+              </div>
+              <h2 className="text-base font-bold text-gray-900">Restricted Area</h2>
+              <p className="text-xs text-gray-500">
+                Administrator authentication is required to view system documentation.
+              </p>
               <button
+                type="button"
                 onClick={() => navigateToStore()}
-                className="text-xs font-semibold text-gray-600 hover:text-gray-900 flex items-center gap-1 cursor-pointer"
+                className="px-4 py-2 bg-gray-100 hover:bg-gray-200 text-gray-700 text-xs font-semibold rounded-lg cursor-pointer"
               >
-                ← Return to Storefront
+                Return to Store
               </button>
             </div>
-            <SchemaDocsModal />
-          </div>
+          )
         )}
       </main>
 

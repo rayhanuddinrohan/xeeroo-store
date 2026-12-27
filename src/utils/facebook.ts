@@ -9,25 +9,18 @@ import { getProductShortUrl, resolveCanonicalStoreDomain } from './productUrl';
 
 export const FACEBOOK_CONFIG_STORAGE_KEY = 'xeeroo_facebook_config';
 
-// Verified permanent Page Access Token for Page "X E E R O O" (ID: 103314657990315)
-export const VERIFIED_PAGE_ACCESS_TOKEN =
-  'EAAUOWYLTVWEBS2A5cuOyKLvmzjVHuTU39ESakSrQImqX8vHxx9KmBTmrXbAZAPZChMBUGgIZCbfIZAQRfS7fbUCW3Px6ZBAsvOVECkfImh70Iw407IUBRdUpbyxFrpOLfugWDhBMw8aFd87bDYtAdbLcKK1hOXlftBEZAfeZCIoIZCwhb0LfpBnoGnqdm0xz10PTqSIZD';
-
 export const ENV_FACEBOOK_PAGE_ID =
   (typeof import.meta !== 'undefined' &&
     ((import.meta as any).env?.VITE_FACEBOOK_PAGE_ID ||
       (import.meta as any).env?.FACEBOOK_PAGE_ID)) ||
   '103314657990315';
 
-export const ENV_FACEBOOK_PAGE_ACCESS_TOKEN =
-  (typeof import.meta !== 'undefined' &&
-    ((import.meta as any).env?.VITE_FACEBOOK_PAGE_ACCESS_TOKEN ||
-      (import.meta as any).env?.FACEBOOK_PAGE_ACCESS_TOKEN)) ||
-  '';
+// Tokens must NEVER be embedded in frontend bundles — always configured server-side in Secrets.
+export const ENV_FACEBOOK_PAGE_ACCESS_TOKEN = '';
 
 export const DEFAULT_FACEBOOK_CONFIG: FacebookConfig = {
   pageId: ENV_FACEBOOK_PAGE_ID || '103314657990315',
-  accessToken: ENV_FACEBOOK_PAGE_ACCESS_TOKEN || VERIFIED_PAGE_ACCESS_TOKEN,
+  accessToken: '',
   enabled: true,
   autoPostOnAdd: false,
   instantPostExplicitlySet: false,
@@ -50,12 +43,7 @@ export const getStoredFacebookConfig = (): FacebookConfig => {
     const raw = localStorage.getItem(FACEBOOK_CONFIG_STORAGE_KEY);
     if (raw) {
       const parsed = JSON.parse(raw);
-      // If user had stored the User Token, automatically upgrade to the Page Access Token
-      const storedToken =
-        parsed.accessToken && parsed.accessToken.startsWith('EAAUOWYLTVWEBSxE1oMD')
-          ? VERIFIED_PAGE_ACCESS_TOKEN
-          : parsed.accessToken || ENV_FACEBOOK_PAGE_ACCESS_TOKEN || VERIFIED_PAGE_ACCESS_TOKEN;
-
+      // Do not persist or return raw access tokens from localStorage
       const resolvedCycleMode: 'continuous' | 'cooldown' | 'unposted_only' =
         parsed.autoPostCycleMode === 'cooldown' ||
         parsed.autoPostCycleMode === 'unposted_only' ||
@@ -69,7 +57,7 @@ export const getStoredFacebookConfig = (): FacebookConfig => {
         ...DEFAULT_FACEBOOK_CONFIG,
         ...parsed,
         pageId: parsed.pageId || ENV_FACEBOOK_PAGE_ID || DEFAULT_FACEBOOK_CONFIG.pageId,
-        accessToken: storedToken,
+        accessToken: '',
         websiteUrl: parsed.websiteUrl || DEFAULT_FACEBOOK_CONFIG.websiteUrl,
         enabled: parsed.enabled !== undefined ? Boolean(parsed.enabled) : true,
         instantPostExplicitlySet: instantExplicit,
@@ -364,73 +352,48 @@ export const verifyFacebookPage = async (
   error?: string;
 }> => {
   const cleanPageId = (pageId || ENV_FACEBOOK_PAGE_ID).trim();
-  const cleanToken = (accessToken || ENV_FACEBOOK_PAGE_ACCESS_TOKEN || VERIFIED_PAGE_ACCESS_TOKEN).trim();
+  const cleanToken = (accessToken || '').trim();
 
-  if (!cleanPageId || !cleanToken) {
-    return { success: false, error: 'Facebook Page ID এবং Access Token প্রদান করুন।' };
+  if (!cleanPageId) {
+    return { success: false, error: 'Please provide a valid Facebook Page ID.' };
   }
 
-  // 1. Attempt verification via server-side proxy
   try {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (typeof window !== 'undefined') {
+      const { auth } = await import('../lib/firebase');
+      if (auth.currentUser) {
+        const idToken = await auth.currentUser.getIdToken();
+        headers['Authorization'] = `Bearer ${idToken}`;
+      }
+    }
     const proxyRes = await fetch('/api/facebook/verify', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ pageId: cleanPageId, accessToken: cleanToken }),
+      headers,
+      body: JSON.stringify({ pageId: cleanPageId, ...(cleanToken ? { accessToken: cleanToken } : {}) }),
     });
 
-    if (proxyRes.ok) {
-      const data = await proxyRes.json();
-      if (data.success) {
-        return {
-          success: true,
-          name: data.page?.name || 'X E E R O O',
-          link: data.page?.link || `https://www.facebook.com/${cleanPageId}`,
-          id: data.page?.id || cleanPageId,
-          isPublished: data.page?.is_published,
-          resolvedToken: data.resolvedToken,
-        };
-      }
+    const data = await proxyRes.json().catch(() => ({}));
+    if (proxyRes.ok && data.success) {
       return {
-        success: false,
-        error: data.error || 'ফেসবুক পেজ ভেরিফিকেশন ব্যর্থ হয়েছে।',
+        success: true,
+        name: data.page?.name || 'X E E R O O',
+        link: data.page?.link || `https://www.facebook.com/${cleanPageId}`,
+        id: data.page?.id || cleanPageId,
+        isPublished: data.page?.is_published,
       };
     }
-  } catch (proxyErr) {
-    console.warn('Facebook verify proxy offline, attempting direct Graph API verify:', proxyErr);
-  }
-
-  // 2. Direct Graph API fallback if proxy fails or returns non-200
-  try {
-    const fbUrl = `https://graph.facebook.com/v19.0/${encodeURIComponent(cleanPageId)}?fields=id,name,link,is_published&access_token=${encodeURIComponent(cleanToken)}`;
-    const fbRes = await fetch(fbUrl);
-    const fbData = await fbRes.json();
-
-    if (fbData.error) {
-      let errorMsg = fbData.error.message || 'ফেসবুক পেজ ভেরিফিকেশন ব্যর্থ হয়েছে।';
-      if (fbData.error.code === 190) {
-        errorMsg = 'Facebook Access Token টি অকার্যকর (Invalid) বা মেয়াদোত্তীর্ণ (Expired) হয়ে গেছে (#190)। নতুন Page Access Token প্রদান করুন।';
-      } else if (fbData.error.code === 200 || fbData.error.code === 10) {
-        errorMsg = `Facebook পারমিশন সমস্যা (#200): পেজটি অ্যাক্সেস করার পর্যাপ্ত পারমিশন নেই (${fbData.error.message})।`;
-      } else if (fbData.error.code === 100) {
-        errorMsg = 'প্রদত্ত Facebook Page ID টি সঠিক নয় (#100)। সঠিক পেজ আইডি যাচাই করুন।';
-      }
-      return { success: false, error: errorMsg };
-    }
-
     return {
-      success: true,
-      name: fbData.name || 'X E E R O O',
-      link: fbData.link || `https://www.facebook.com/${cleanPageId}`,
-      id: fbData.id || cleanPageId,
-      isPublished: fbData.is_published,
+      success: false,
+      error: data.error || 'Facebook page verification failed. Ensure FACEBOOK_PAGE_ACCESS_TOKEN is set in server Secrets.',
     };
   } catch (err: unknown) {
     const error = err as { message?: string };
     return {
       success: false,
       error: error.message
-        ? `ফেসবুক সার্ভারের সাথে সংযোগ স্থাপন করা যায়নি: ${error.message}`
-        : 'সার্ভারের সাথে সংযোগ স্থাপন করা যায়নি। অনুগ্রহ করে ইন্টারনেট সংযোগ চেক করে আবার চেষ্টা করুন।',
+        ? `Unable to reach verification server: ${error.message}`
+        : 'Unable to reach verification server. Please try again.',
     };
   }
 };
@@ -451,12 +414,12 @@ export const publishProductToFacebook = async (
   message: string;
 }> => {
   const cleanPageId = (config.pageId || ENV_FACEBOOK_PAGE_ID).trim();
-  const cleanToken = (config.accessToken || ENV_FACEBOOK_PAGE_ACCESS_TOKEN || VERIFIED_PAGE_ACCESS_TOKEN).trim();
+  const cleanToken = (config.accessToken || '').trim();
 
-  if (!cleanPageId || !cleanToken) {
+  if (!cleanPageId) {
     return {
       success: false,
-      message: 'Facebook Page ID অথবা Access Token পাওয়া যায়নি। অনুগ্রহ করে FACEBOOK_PAGE_ID ও FACEBOOK_PAGE_ACCESS_TOKEN বা সেটিংস চেক করুন।',
+      message: 'Facebook Page ID is missing. Please configure FACEBOOK_PAGE_ID in server Secrets.',
     };
   }
 
@@ -473,15 +436,22 @@ export const publishProductToFacebook = async (
     primaryImage = `${origin.replace(/\/+$/, '')}${primaryImage}`;
   }
 
-  // 1. Try server-side proxy
-  let proxyFailed = false;
+  // Strictly route publishing through the authenticated server-side proxy (never expose tokens in browser).
   try {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (typeof window !== 'undefined') {
+      const { auth } = await import('../lib/firebase');
+      if (auth.currentUser) {
+        const idToken = await auth.currentUser.getIdToken();
+        headers['Authorization'] = `Bearer ${idToken}`;
+      }
+    }
     const response = await fetch('/api/facebook/publish', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify({
         pageId: cleanPageId,
-        accessToken: cleanToken,
+        ...(cleanToken ? { accessToken: cleanToken } : {}),
         caption,
         imageUrl: primaryImage,
         productUrl,
@@ -489,47 +459,27 @@ export const publishProductToFacebook = async (
       }),
     });
 
-    if (response.ok) {
-      const result = await response.json();
-      if (result.success) {
-        return {
-          success: true,
-          postId: result.postId,
-          postUrl: result.postUrl || `https://www.facebook.com/${result.postId || cleanPageId}`,
-          message: result.message || 'ফেসবুক পেজে প্রোডাক্টটি সফলভাবে পোস্ট হয়েছে!',
-        };
-      } else {
-        // Legitimate error from Facebook Graph API (e.g. token expired, permissions)
-        return {
-          success: false,
-          message: result.error || 'ফেসবুক পেজে পোস্ট করতে ব্যর্থ হয়েছে।',
-        };
-      }
-    } else {
-      proxyFailed = true;
+    const result = await response.json().catch(() => ({}));
+    if (response.ok && result.success) {
+      return {
+        success: true,
+        postId: result.postId,
+        postUrl: result.postUrl || `https://www.facebook.com/${result.postId || cleanPageId}`,
+        message: result.message || 'Product published to Facebook Page successfully!',
+      };
     }
-  } catch (proxyErr) {
-    console.warn('Facebook server proxy unreachable, executing direct Graph API fallback:', proxyErr);
-    proxyFailed = true;
+    return {
+      success: false,
+      message:
+        result.error ||
+        'Facebook publish failed. Ensure you are signed in as admin and FACEBOOK_PAGE_ACCESS_TOKEN is set in Secrets.',
+    };
+  } catch {
+    return {
+      success: false,
+      message: 'Unable to reach the Facebook publishing server endpoint.',
+    };
   }
-
-  // 2. Direct client-side Facebook Graph API fallback
-  if (proxyFailed) {
-    console.log('[Facebook Auto-Post] Executing direct Graph API publish fallback...');
-    return await publishDirectlyToFacebookGraphApi(
-      cleanPageId,
-      cleanToken,
-      caption,
-      primaryImage,
-      productUrl,
-      product.title
-    );
-  }
-
-  return {
-    success: false,
-    message: 'ফেসবুক পোস্ট করার সময় অপ্রত্যাশিত ত্রুটি ঘটেছে। অনুগ্রহ করে আবার চেষ্টা করুন।',
-  };
 };
 
 /**

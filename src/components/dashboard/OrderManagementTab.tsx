@@ -5,6 +5,7 @@
 
 import React, { useState, useMemo } from 'react';
 import { useStore } from '../../context/StoreContext';
+import { getFirebaseAuthHeaders } from '../../lib/firebase';
 import { Order, OrderStatus } from '../../types';
 import { formatBDT } from '../../utils/currency';
 import {
@@ -124,9 +125,10 @@ export const OrderManagementTab: React.FC = () => {
     };
 
     try {
+      const headers = await getFirebaseAuthHeaders({ 'Content-Type': 'application/json' });
       const res = await fetch('/api/businesskoro/orders', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify(payload),
       });
 
@@ -180,7 +182,8 @@ export const OrderManagementTab: React.FC = () => {
       const q = new URLSearchParams();
       q.set('orderId', statusOrderIdInput.trim());
 
-      const res = await fetch(`/api/businesskoro/order-status?${q.toString()}`);
+      const headers = await getFirebaseAuthHeaders({ Accept: 'application/json' });
+      const res = await fetch(`/api/businesskoro/order-status?${q.toString()}`, { headers });
       const rawText = await res.text();
       let data: any = null;
       try {

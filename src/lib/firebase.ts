@@ -49,6 +49,27 @@ export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
 
 /**
+ * Returns HTTP Authorization header with the current user's Firebase ID token (when signed in).
+ */
+export async function getFirebaseAuthHeaders(
+  extraHeaders: Record<string, string> = {}
+): Promise<Record<string, string>> {
+  const headers: Record<string, string> = { ...extraHeaders };
+  try {
+    const user = auth.currentUser;
+    if (user) {
+      const idToken = await user.getIdToken();
+      if (idToken) {
+        headers['Authorization'] = `Bearer ${idToken}`;
+      }
+    }
+  } catch {
+    // ignore token fetch error; server will reject protected endpoints with 401
+  }
+  return headers;
+}
+
+/**
  * Recursively removes keys with `undefined` values from objects and arrays
  * because Cloud Firestore throws `Unsupported field value: undefined` on setDoc/batch.set.
  */
@@ -199,23 +220,24 @@ export const fetchFirestoreUserProfile = async (uid: string) => {
   }
 };
 
-// Save User/Customer to Firestore (both `users` and `customers` collections for full compatibility)
+// Save User/Customer to Firestore (both `users` and `customers` collections for full compatibility).
+// NEVER writes plaintext `password` to Firestore — only optional salted PBKDF2 `passwordHash`.
 export const saveFirestoreCustomer = async (user: User): Promise<boolean> => {
   try {
-    const userPayload = {
+    const userPayload: Record<string, any> = removeUndefinedValues({
       id: user.id,
-      email: user.email,
+      email: (user.email || '').trim().toLowerCase(),
       fullName: user.fullName,
       role: user.role,
       gender: user.gender || 'male',
       phone: user.phone || '',
-      password: user.password || '',
       approvalStatus: user.approvalStatus || 'approved',
       isVerified: user.isVerified ?? true,
       isBanned: user.isBanned ?? false,
       avatarUrl: user.avatarUrl || '',
       createdAt: user.createdAt || new Date().toISOString(),
       updatedAt: new Date().toISOString(),
+      ...(user.passwordHash ? { passwordHash: user.passwordHash } : {}),
       address: user.address || {
         fullName: user.fullName,
         street: '',
@@ -225,7 +247,7 @@ export const saveFirestoreCustomer = async (user: User): Promise<boolean> => {
         country: 'Bangladesh',
         phone: user.phone || '',
       },
-    };
+    });
 
     // Save to 'users' collection
     await setDoc(doc(db, 'users', user.id), userPayload, { merge: true });
@@ -314,7 +336,6 @@ export const fetchFirestoreUsers = async (): Promise<User[]> => {
           fullName: data.fullName || 'User',
           gender: (data.gender as any) || 'male',
           phone: data.phone || '',
-          password: data.password || '',
           avatarUrl: data.avatarUrl || '',
           createdAt: data.createdAt || new Date().toISOString(),
           approvalStatus: data.approvalStatus || 'approved',
@@ -350,7 +371,8 @@ export const fetchFirestoreUserByIdentifier = async (identifier: string): Promis
             fullName: data.fullName || 'User',
             gender: (data.gender as any) || 'male',
             phone: data.phone || '',
-            password: data.password || '',
+            password: data.password || undefined,
+            passwordHash: data.passwordHash || undefined,
             avatarUrl: data.avatarUrl || '',
             createdAt: data.createdAt || new Date().toISOString(),
             approvalStatus: data.approvalStatus || 'approved',
@@ -379,7 +401,8 @@ export const fetchFirestoreUserByIdentifier = async (identifier: string): Promis
             fullName: data.fullName || 'User',
             gender: (data.gender as any) || 'male',
             phone: data.phone || '',
-            password: data.password || '',
+            password: data.password || undefined,
+            passwordHash: data.passwordHash || undefined,
             avatarUrl: data.avatarUrl || '',
             createdAt: data.createdAt || new Date().toISOString(),
             approvalStatus: data.approvalStatus || 'approved',
@@ -406,7 +429,8 @@ export const fetchFirestoreUserByIdentifier = async (identifier: string): Promis
               fullName: data.fullName || 'User',
               gender: (data.gender as any) || 'male',
               phone: data.phone || '',
-              password: data.password || '',
+              password: data.password || undefined,
+              passwordHash: data.passwordHash || undefined,
               avatarUrl: data.avatarUrl || '',
               createdAt: data.createdAt || new Date().toISOString(),
               approvalStatus: data.approvalStatus || 'approved',
@@ -433,7 +457,8 @@ export const fetchFirestoreUserByIdentifier = async (identifier: string): Promis
           fullName: data.fullName || 'Customer',
           gender: (data.gender as any) || 'male',
           phone: data.phone || '',
-          password: data.password || '',
+          password: data.password || undefined,
+          passwordHash: data.passwordHash || undefined,
           avatarUrl: data.avatarUrl || '',
           createdAt: data.createdAt || new Date().toISOString(),
           approvalStatus: data.approvalStatus || 'approved',
@@ -1260,7 +1285,6 @@ export const subscribeToFirestoreUsers = (
             fullName: data.fullName || 'User',
             gender: (data.gender as any) || 'male',
             phone: data.phone || '',
-            password: data.password || '',
             avatarUrl: data.avatarUrl || '',
             createdAt: data.createdAt || new Date().toISOString(),
             approvalStatus: data.approvalStatus || 'approved',

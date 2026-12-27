@@ -21,6 +21,7 @@ export interface User {
   createdAt: string;
   phone?: string;
   password?: string;
+  passwordHash?: string;
   approvalStatus?: UserApprovalStatus;
   isBanned?: boolean;
   isVerified?: boolean;

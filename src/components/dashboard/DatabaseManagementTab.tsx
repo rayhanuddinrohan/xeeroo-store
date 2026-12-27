@@ -5,6 +5,7 @@
 
 import React, { useState } from 'react';
 import { useStore } from '../../context/StoreContext';
+import { getFirebaseAuthHeaders } from '../../lib/firebase';
 import { formatBDT } from '../../utils/currency';
 import {
   Database,
@@ -67,8 +68,8 @@ export const DatabaseManagementTab: React.FC = () => {
   const [createdAdminResult, setCreatedAdminResult] = useState<{ email: string; pass: string } | null>(null);
   const [copiedText, setCopiedText] = useState(false);
 
-  // MongoDB Atlas Integration States
-  const [mongoUri, setMongoUri] = useState(() => localStorage.getItem('xeeroo_mongodb_uri') || '');
+  // MongoDB Atlas Integration States (keep URI strictly in memory — never persist DB credentials in localStorage)
+  const [mongoUri, setMongoUri] = useState('');
   const [showMongoUri, setShowMongoUri] = useState(false);
   const [isMongoTesting, setIsMongoTesting] = useState(false);
   const [isMongoSyncing, setIsMongoSyncing] = useState(false);
@@ -83,7 +84,11 @@ export const DatabaseManagementTab: React.FC = () => {
 
   const handleSaveMongoUri = (uri: string) => {
     setMongoUri(uri);
-    localStorage.setItem('xeeroo_mongodb_uri', uri.trim());
+    try {
+      localStorage.removeItem('xeeroo_mongodb_uri');
+    } catch {
+      // ignore
+    }
   };
 
   const handleTestMongo = async () => {
@@ -94,9 +99,10 @@ export const DatabaseManagementTab: React.FC = () => {
     setIsMongoTesting(true);
     setMongoTestResult(null);
     try {
+      const headers = await getFirebaseAuthHeaders({ 'Content-Type': 'application/json' });
       const res = await fetch('/api/mongodb/test', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({ connectionUri: mongoUri.trim() }),
       });
       const data = await res.json();
@@ -108,7 +114,6 @@ export const DatabaseManagementTab: React.FC = () => {
           collections: data.collections,
         });
         addToast(data.message, 'success');
-        localStorage.setItem('xeeroo_mongodb_uri', mongoUri.trim());
       } else {
         setMongoTestResult({
           success: false,
@@ -135,9 +140,10 @@ export const DatabaseManagementTab: React.FC = () => {
     }
     setIsMongoSyncing(true);
     try {
+      const headers = await getFirebaseAuthHeaders({ 'Content-Type': 'application/json' });
       const res = await fetch('/api/mongodb/sync', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           connectionUri: mongoUri.trim(),
           data: { products, categories, orders, users },
@@ -164,9 +170,10 @@ export const DatabaseManagementTab: React.FC = () => {
     }
     setIsMongoPulling(true);
     try {
+      const headers = await getFirebaseAuthHeaders({ 'Content-Type': 'application/json' });
       const res = await fetch('/api/mongodb/pull', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({ connectionUri: mongoUri.trim() }),
       });
       const data = await res.json();
@@ -225,13 +232,14 @@ export const DatabaseManagementTab: React.FC = () => {
     setIsCreatingAdmin(false);
 
     if (res.success) {
-      setCreatedAdminResult({ email: adminEmail.trim(), pass: adminPassword });
+      setCreatedAdminResult({ email: adminEmail.trim(), pass: '•••••••• (stored as salted PBKDF2 hash)' });
+      setAdminPassword('');
     }
   };
 
   const handleCopyCredentials = () => {
     if (!createdAdminResult) return;
-    navigator.clipboard.writeText(`Email: ${createdAdminResult.email}\nPassword: ${createdAdminResult.pass}`);
+    navigator.clipboard.writeText(`Email: ${createdAdminResult.email}`);
     setCopiedText(true);
     setTimeout(() => setCopiedText(false), 2000);
   };
