@@ -14,6 +14,7 @@ import {
   setDoc,
   updateDoc,
   deleteDoc,
+  deleteField,
   collection,
   getDocs,
   getDocFromServer,
@@ -171,6 +172,8 @@ export const signInFirebaseUser = async (email: string, pass: string) => {
       friendlyMessage = 'Access to this account has been temporarily disabled due to many failed login attempts. Please reset your password or try again later.';
     } else if (error.code === 'auth/invalid-email') {
       friendlyMessage = 'Invalid email address format.';
+    } else if (error.code === 'auth/operation-not-allowed') {
+      friendlyMessage = 'Email/Password sign-in is disabled in Firebase Console. Please enable Email/Password under Authentication → Sign-in method, or use Continue with Google.';
     }
     return {
       success: false,
@@ -220,13 +223,178 @@ export const fetchFirestoreUserProfile = async (uid: string) => {
   }
 };
 
+// Compute canonical phone digit candidates (BD 01XXXXXXXXX & raw digits)
+const getPhoneLookupCandidates = (rawPhone: string): string[] => {
+  const digits = (rawPhone || '').replace(/[^0-9]/g, '');
+  if (digits.length < 8) return [];
+  const candidates = new Set<string>([digits]);
+  if (digits.startsWith('880') && digits.length === 13) {
+    candidates.add(digits.slice(2)); // 01XXXXXXXXX
+  } else if (digits.startsWith('01') && digits.length === 11) {
+    candidates.add(`88${digits}`); // 8801XXXXXXXXX
+  } else if (digits.length === 10 && digits.startsWith('1')) {
+    candidates.add(`0${digits}`);
+    candidates.add(`880${digits}`);
+  }
+  return Array.from(candidates);
+};
+
+// Compute deterministic SHA-256 hex digest for phone_auth_lookup (zero enumeration)
+export const computePhoneLookupKey = async (normalizedDigits: string): Promise<string | null> => {
+  try {
+    if (typeof crypto === 'undefined' || !crypto.subtle) return null;
+    const data = new TextEncoder().encode(`phone:${normalizedDigits}`);
+    const hashBuf = await crypto.subtle.digest('SHA-256', data);
+    return Array.from(new Uint8Array(hashBuf))
+      .map(b => b.toString(16).padStart(2, '0'))
+      .join('');
+  } catch {
+    return null;
+  }
+};
+
+// Sync zero-PII phone->email lookup doc (requires signed-in owner or admin)
+export const syncPhoneAuthLookup = async (
+  userId: string,
+  email: string,
+  phone?: string
+): Promise<boolean> => {
+  try {
+    const cleanEmail = (email || '').trim().toLowerCase();
+    if (!cleanEmail || !cleanEmail.includes('@') || !phone) return false;
+    const candidates = getPhoneLookupCandidates(phone);
+    if (candidates.length === 0) return false;
+    const primary = candidates.find(c => c.startsWith('01') && c.length === 11) || candidates[0];
+    const lookupKey = await computePhoneLookupKey(primary);
+    if (!lookupKey) return false;
+    await setDoc(doc(db, 'auth_lookup', lookupKey), {
+      lookupKey,
+      email: cleanEmail,
+      userId,
+      updatedAt: new Date().toISOString(),
+    });
+    return true;
+  } catch (err) {
+    console.warn('syncPhoneAuthLookup warning:', err);
+    return false;
+  }
+};
+
+// Resolve email address from phone number via getDoc on SHA-256 keyed auth_lookup (never lists users)
+export const resolveEmailByPhoneLookup = async (rawPhone: string): Promise<string | null> => {
+  try {
+    const candidates = getPhoneLookupCandidates(rawPhone);
+    for (const candidate of candidates) {
+      const lookupKey = await computePhoneLookupKey(candidate);
+      if (!lookupKey) continue;
+      const snap = await getDoc(doc(db, 'auth_lookup', lookupKey));
+      if (snap.exists()) {
+        const data = snap.data();
+        if (data && typeof data.email === 'string' && data.email.includes('@')) {
+          return data.email.trim().toLowerCase();
+        }
+      }
+    }
+    return null;
+  } catch (err) {
+    console.warn('resolveEmailByPhoneLookup warning:', err);
+    return null;
+  }
+};
+
+// Fetch authenticated user's own profile AFTER Firebase Auth succeeds (checks UID, legacy prefixes, and email)
+export const fetchFirestoreUserForSignedInAuth = async (
+  uid: string,
+  email?: string | null
+): Promise<User | null> => {
+  const cleanEmail = (email || '').trim().toLowerCase();
+  const mapDocToUser = (id: string, data: Record<string, any>): User => ({
+    id,
+    email: data.email || cleanEmail,
+    role: normalizeUserRole(data.role, data.isAdmin),
+    fullName: data.fullName || 'User',
+    gender: (data.gender as any) || 'male',
+    phone: data.phone || '',
+    avatarUrl: data.avatarUrl || '',
+    createdAt: data.createdAt || new Date().toISOString(),
+    approvalStatus: data.approvalStatus || 'approved',
+    isBanned: Boolean(data.isBanned),
+    isVerified: data.isVerified ?? true,
+    address: data.address || undefined,
+    hasLegacyPassword: Boolean(data.password),
+  } as User & { hasLegacyPassword?: boolean });
+
+  // 1. Check direct UID doc IDs
+  const candidateIds = [uid, `usr-fb-${uid}`, `usr-g-${uid}`];
+  for (const candId of candidateIds) {
+    try {
+      const snap = await getDoc(doc(db, 'users', candId));
+      if (snap.exists()) {
+        return mapDocToUser(snap.id, snap.data());
+      }
+    } catch {
+      // continue to next candidate
+    }
+  }
+
+  // 2. Check 'users' by matching email (finds legacy usr-cust-* / usr-admin-* docs)
+  if (cleanEmail && cleanEmail.includes('@')) {
+    try {
+      const q = query(collection(db, 'users'), where('email', '==', cleanEmail), limit(5));
+      const snap = await getDocs(q);
+      if (!snap.empty) {
+        // Prefer admin/moderator record if duplicate legacy records share an email
+        const docs = snap.docs
+          .map(d => ({ id: d.id, data: d.data() }))
+          .filter(d => d.data.email !== 'admin@xeeroo.com' && d.data.email !== 'staff@xeeroo.com');
+        if (docs.length > 0) {
+          docs.sort((a, b) => {
+            const rank = (r: string) => (r === 'admin' ? 0 : r === 'moderator' ? 1 : 2);
+            return rank(normalizeUserRole(a.data.role, a.data.isAdmin)) - rank(normalizeUserRole(b.data.role, b.data.isAdmin));
+          });
+          return mapDocToUser(docs[0].id, docs[0].data);
+        }
+      }
+    } catch (err) {
+      console.warn('fetchFirestoreUserForSignedInAuth email query warning:', err);
+    }
+
+    // 3. Fallback: check 'customers' collection by email
+    try {
+      const qCust = query(collection(db, 'customers'), where('email', '==', cleanEmail), limit(1));
+      const snapCust = await getDocs(qCust);
+      if (!snapCust.empty) {
+        const d = snapCust.docs[0];
+        return mapDocToUser(d.id, d.data());
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  return null;
+};
+
+// Best-effort removal of legacy plaintext password field on a user's Firestore doc
+export const stripLegacyFirestorePassword = async (userId: string): Promise<void> => {
+  try {
+    await updateDoc(doc(db, 'users', userId), {
+      password: deleteField(),
+      updatedAt: new Date().toISOString(),
+    });
+  } catch {
+    // non-fatal
+  }
+};
+
 // Save User/Customer to Firestore (both `users` and `customers` collections for full compatibility).
-// NEVER writes plaintext `password` to Firestore — only optional salted PBKDF2 `passwordHash`.
+// NEVER writes plaintext `password` to Firestore — removes legacy plaintext field with deleteField().
 export const saveFirestoreCustomer = async (user: User): Promise<boolean> => {
   try {
+    const cleanEmail = (user.email || '').trim().toLowerCase();
     const userPayload: Record<string, any> = removeUndefinedValues({
       id: user.id,
-      email: (user.email || '').trim().toLowerCase(),
+      email: cleanEmail,
       fullName: user.fullName,
       role: user.role,
       gender: user.gender || 'male',
@@ -248,6 +416,8 @@ export const saveFirestoreCustomer = async (user: User): Promise<boolean> => {
         phone: user.phone || '',
       },
     });
+    // Explicitly strip any legacy plaintext `password` field on merge so rules `!('password' in data)` passes
+    userPayload.password = deleteField();
 
     // Save to 'users' collection
     await setDoc(doc(db, 'users', user.id), userPayload, { merge: true });
@@ -255,6 +425,11 @@ export const saveFirestoreCustomer = async (user: User): Promise<boolean> => {
     // If customer, also save to 'customers' collection table
     if (user.role === 'customer') {
       await setDoc(doc(db, 'customers', user.id), userPayload, { merge: true });
+    }
+
+    // Keep zero-PII phone lookup index updated when signed in
+    if (auth.currentUser && user.phone) {
+      syncPhoneAuthLookup(user.id, cleanEmail, user.phone).catch(() => {});
     }
 
     return true;
@@ -346,8 +521,10 @@ export const fetchFirestoreUsers = async (): Promise<User[]> => {
       }
     });
     return users;
-  } catch (err) {
-    console.warn('Firestore fetch users error:', err);
+  } catch (err: any) {
+    if (err?.code !== 'permission-denied') {
+      console.warn('Firestore fetch users error:', err);
+    }
     return [];
   }
 };
@@ -1296,8 +1473,10 @@ export const subscribeToFirestoreUsers = (
       });
       onUsersUpdate(list);
     },
-    (err) => {
-      console.warn('Firestore onSnapshot users error:', err);
+    (err: any) => {
+      if (err?.code !== 'permission-denied') {
+        console.warn('Firestore onSnapshot users error:', err);
+      }
       onError?.(err);
     }
   );

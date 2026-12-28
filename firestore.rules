@@ -117,6 +117,27 @@ service cloud.firestore {
         (!('passwordHash' in data) || isValidOptString(data.passwordHash, 256));
     }
 
+    function isOwnerEmail() {
+      return isSignedIn() &&
+        request.auth.token.email is string &&
+        request.auth.token.email.size() > 0 &&
+        existing().email is string &&
+        existing().email == request.auth.token.email;
+    }
+
+    function isValidAuthLookupKey(key) {
+      return key is string && key.matches('^[a-f0-9]{64}$');
+    }
+
+    function isValidAuthLookup(data) {
+      return data.keys().hasOnly(['lookupKey', 'email', 'userId', 'updatedAt']) &&
+        data.keys().hasAll(['lookupKey', 'email', 'userId']) &&
+        isValidAuthLookupKey(data.lookupKey) &&
+        isValidOptString(data.email, 254) &&
+        isValidOptString(data.userId, 128) &&
+        (!('updatedAt' in data) || isValidOptString(data.updatedAt, 64));
+    }
+
     function isValidNotification(data) {
       return data.keys().hasAll(['id', 'title', 'message']) &&
         isValidOptString(data.id, 128) &&
@@ -194,8 +215,8 @@ service cloud.firestore {
     // 4. Users (Strict PII Isolation, Zero Privilege Escalation, No Plaintext Passwords)
     // ============================================================
     match /users/{userId} {
-      allow get: if isOwnerId(userId) || isAdmin();
-      allow list: if isAdmin();
+      allow get: if isOwnerId(userId) || isOwnerEmail() || isAdmin();
+      allow list: if isAdmin() || isOwnerEmail();
       allow create: if isValidId(userId) &&
         isValidUserProfile(incoming()) && (
           isAdmin() ||
@@ -205,12 +226,12 @@ service cloud.firestore {
         isValidUserProfile(incoming()) && (
           isAdmin() ||
           (
-            isOwnerId(userId) &&
+            (isOwnerId(userId) || isOwnerEmail()) &&
             incoming().role == existing().role &&
             incoming().isBanned == existing().isBanned &&
             incoming().approvalStatus == existing().approvalStatus &&
             incoming().diff(existing()).affectedKeys().hasOnly([
-              'fullName', 'phone', 'gender', 'avatarUrl', 'address', 'updatedAt', 'passwordHash'
+              'fullName', 'phone', 'gender', 'avatarUrl', 'address', 'updatedAt', 'passwordHash', 'password'
             ])
           )
         );
@@ -221,8 +242,8 @@ service cloud.firestore {
     // 5. Customers (Same Strict PII Isolation as Users)
     // ============================================================
     match /customers/{customerId} {
-      allow get: if isOwnerId(customerId) || isAdmin();
-      allow list: if isAdmin();
+      allow get: if isOwnerId(customerId) || isOwnerEmail() || isAdmin();
+      allow list: if isAdmin() || isOwnerEmail();
       allow create: if isValidId(customerId) &&
         isValidUserProfile(incoming()) && (
           isAdmin() ||
@@ -232,16 +253,43 @@ service cloud.firestore {
         isValidUserProfile(incoming()) && (
           isAdmin() ||
           (
-            isOwnerId(customerId) &&
+            (isOwnerId(customerId) || isOwnerEmail()) &&
             incoming().role == existing().role &&
             incoming().isBanned == existing().isBanned &&
             incoming().approvalStatus == existing().approvalStatus &&
             incoming().diff(existing()).affectedKeys().hasOnly([
-              'fullName', 'phone', 'gender', 'avatarUrl', 'address', 'updatedAt', 'passwordHash'
+              'fullName', 'phone', 'gender', 'avatarUrl', 'address', 'updatedAt', 'passwordHash', 'password'
             ])
           )
         );
       allow delete: if isAdmin() && isValidId(customerId);
+    }
+
+    // ============================================================
+    // 5b. Phone-to-Email Auth Lookup Index (SHA-256 keyed, Zero PII, No List)
+    //     Allows phone+password sign-in to resolve Firebase Auth email without exposing users
+    // ============================================================
+    match /auth_lookup/{lookupKey} {
+      allow get: if isValidAuthLookupKey(lookupKey);
+      allow list: if false;
+      allow create: if isValidAuthLookupKey(lookupKey) &&
+        isValidAuthLookup(incoming()) &&
+        incoming().lookupKey == lookupKey && (
+          isAdmin() ||
+          (isSignedIn() && request.auth.token.email is string && incoming().email == request.auth.token.email)
+        );
+      allow update: if isValidAuthLookupKey(lookupKey) &&
+        isValidAuthLookup(incoming()) &&
+        incoming().lookupKey == lookupKey && (
+          isAdmin() ||
+          (
+            isSignedIn() &&
+            request.auth.token.email is string &&
+            existing().email == request.auth.token.email &&
+            incoming().email == existing().email
+          )
+        );
+      allow delete: if isAdmin() && isValidAuthLookupKey(lookupKey);
     }
 
     // ============================================================

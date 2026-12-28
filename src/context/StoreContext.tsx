@@ -8,10 +8,8 @@ import { signOut } from 'firebase/auth';
 import {
   generateSecureOtp,
   hashPasswordPBKDF2,
-  isPasswordHashed,
   sanitizeText,
   stripSensitiveUserFields,
-  verifyPasswordPBKDF2,
 } from '../utils/security';
 import {
   BannerSlide,
@@ -41,11 +39,13 @@ import {
   auth,
   signInFirebaseUser,
   sendFirebasePasswordReset,
-  fetchFirestoreUserProfile,
   saveFirestoreUserProfile,
   saveFirestoreCustomer,
   fetchFirestoreUsers,
-  fetchFirestoreUserByIdentifier,
+  fetchFirestoreUserForSignedInAuth,
+  resolveEmailByPhoneLookup,
+  syncPhoneAuthLookup,
+  stripLegacyFirestorePassword,
   normalizeUserRole,
   saveFirestoreProduct,
   deleteFirestoreProduct,
@@ -1341,7 +1341,8 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const canViewAnalytics = currentUser?.role === 'admin';
   const canUpdateOrderStatus = isStaff;
 
-  // Auth Operations: Unified Database & Firebase Password Validation
+  // Auth Operations: Firebase Auth first (server-verified), then Firestore profile lookup
+  // Phone login resolves email via SHA-256 keyed zero-PII auth_lookup (never lists users).
   const login = async (
     identifier: string,
     password?: string
@@ -1365,150 +1366,152 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       return { success: false, message: 'Legacy admin account removed. Please use your registered account.' };
     }
 
-    // 1. Query Firestore directly for authoritative credentials & role
-    let matchedUser: User | null = await fetchFirestoreUserByIdentifier(identifier);
-    if (!matchedUser) {
-      matchedUser =
-        users.find(u => {
-          const emailMatches = Boolean(u.email && u.email.toLowerCase().trim() === clean);
-          const uPhoneDigits = (u.phone || '').replace(/[^0-9]/g, '');
-          const phoneMatches = Boolean(
-            cleanDigits.length >= 8 &&
-              (uPhoneDigits === cleanDigits ||
-                uPhoneDigits.endsWith(cleanDigits) ||
-                cleanDigits.endsWith(uPhoneDigits))
-          );
-          return emailMatches || phoneMatches || u.id === identifier.trim();
-        }) || null;
-    }
-
-    // 3. Authenticate via Firebase Auth first (strongest server-side check)
-    let fbAuthSucceeded = false;
+    // 1. Resolve target email (directly for email login, or via SHA-256 keyed auth_lookup for phone login)
+    let authEmail = '';
     if (clean.includes('@')) {
-      const fbAuthRes = await signInFirebaseUser(clean, password);
-      if (fbAuthRes.success && fbAuthRes.user) {
-        fbAuthSucceeded = true;
-        if (!matchedUser) {
-          const fbUser = fbAuthRes.user;
-          const firestoreProfile = await fetchFirestoreUserProfile(fbUser.uid);
-          const assignedRole: UserRole = normalizeUserRole(
-            firestoreProfile?.role,
-            firestoreProfile?.isAdmin
-          );
-          const loggedInUser: User = {
-            id: `usr-fb-${fbUser.uid}`,
-            email: fbUser.email || clean,
-            fullName: sanitizeText((firestoreProfile?.fullName as string) || fbUser.displayName || 'User', 120),
-            role: assignedRole,
-            phone: sanitizeText((firestoreProfile?.phone as string) || fbUser.phoneNumber || '', 30),
-            approvalStatus: (firestoreProfile?.approvalStatus as any) || 'approved',
-            isVerified: true,
-            avatarUrl: fbUser.photoURL || '',
-            gender: (firestoreProfile?.gender as any) || 'male',
-            createdAt: new Date().toISOString(),
-            isBanned: Boolean(firestoreProfile?.isBanned),
-          };
-          if (loggedInUser.isBanned) {
-            await signOut(auth).catch(() => {});
-            addToast('This account has been suspended by administration.', 'error');
-            return { success: false, message: 'Account suspended' };
-          }
-          setUsers(prev => {
-            const filtered = prev.filter(u => u.email.toLowerCase() !== clean && u.id !== loggedInUser.id);
-            return [...filtered, stripSensitiveUserFields(loggedInUser) as User];
-          });
-          setCurrentUserId(loggedInUser.id);
-          localStorage.setItem(STORAGE_KEY_CURRENT_USER_ID, loggedInUser.id);
-          setIsAuthModalOpen(false);
-          addToast(
-            loggedInUser.role === 'admin'
-              ? `Welcome back, ${loggedInUser.fullName} (Administrator)!`
-              : `Signed in successfully as ${loggedInUser.fullName}!`,
-            'success'
-          );
-          return { success: true, message: 'Logged in successfully', user: loggedInUser };
-        }
-      } else if (
-        !matchedUser &&
-        (fbAuthRes.code === 'auth/wrong-password' ||
-          fbAuthRes.code === 'auth/invalid-credential' ||
-          fbAuthRes.code === 'auth/invalid-login-credentials')
-      ) {
-        addToast('Incorrect credentials or account not found.', 'error');
-        return { success: false, message: 'Incorrect credentials or account not found.' };
-      }
-    }
-
-    // 4. Verify matched Firestore record via PBKDF2-SHA256 hash (or transparently upgrade legacy record)
-    if (matchedUser) {
-      let isPasswordValid = fbAuthSucceeded;
-
-      if (!isPasswordValid && matchedUser.passwordHash && isPasswordHashed(matchedUser.passwordHash)) {
-        isPasswordValid = await verifyPasswordPBKDF2(password, matchedUser.passwordHash);
-      }
-
-      if (!isPasswordValid && matchedUser.password) {
-        // Legacy plaintext migration path: verify once, then immediately upgrade to PBKDF2 hash & drop plaintext
-        if (isPasswordHashed(matchedUser.password)) {
-          isPasswordValid = await verifyPasswordPBKDF2(password, matchedUser.password);
-        } else if (matchedUser.password === password) {
-          isPasswordValid = true;
-          try {
-            const upgradedHash = await hashPasswordPBKDF2(password);
-            await saveFirestoreCustomer({ ...matchedUser, password: undefined, passwordHash: upgradedHash });
-          } catch {
-            // non-fatal migration error
-          }
-        }
-      }
-
-      if (!isPasswordValid) {
-        addToast('Incorrect password entered. Please check your credentials.', 'error');
-        return { success: false, message: 'Incorrect password entered.' };
-      }
-
-      if (matchedUser.isBanned) {
-        await signOut(auth).catch(() => {});
-        addToast('This account has been suspended by administration.', 'error');
-        return { success: false, message: 'Account suspended' };
-      }
-
-      const authoritativeRole: UserRole = normalizeUserRole(matchedUser.role);
-      const safeLoggedInUser = stripSensitiveUserFields({
-        ...matchedUser,
-        role: authoritativeRole,
-      }) as User;
-
-      setUsers(prev => {
-        const filtered = prev.filter(
-          u =>
-            u.id !== safeLoggedInUser.id &&
-            (u.email ? u.email.toLowerCase() !== safeLoggedInUser.email.toLowerCase() : true)
-        );
-        return [...filtered, safeLoggedInUser];
-      });
-
-      setCurrentUserId(safeLoggedInUser.id);
-      localStorage.setItem(STORAGE_KEY_CURRENT_USER_ID, safeLoggedInUser.id);
-      setIsAuthModalOpen(false);
-
-      if (safeLoggedInUser.role === 'admin') {
-        addToast(`Welcome back, ${safeLoggedInUser.fullName} (Administrator)!`, 'success');
-      } else if (safeLoggedInUser.role === 'moderator') {
-        addToast(`Welcome back, ${safeLoggedInUser.fullName} (Staff/Moderator)!`, 'success');
+      authEmail = clean;
+    } else if (cleanDigits.length >= 8) {
+      const resolvedEmail = await resolveEmailByPhoneLookup(identifier);
+      if (resolvedEmail) {
+        authEmail = resolvedEmail;
       } else {
-        addToast(`Signed in successfully as ${safeLoggedInUser.fullName}!`, 'success');
+        // Fallback: check local cached users list only to resolve the email (never bypasses Firebase Auth)
+        const localMatch = users.find(u => {
+          const uPhoneDigits = (u.phone || '').replace(/[^0-9]/g, '');
+          return (
+            u.email &&
+            uPhoneDigits.length >= 8 &&
+            (uPhoneDigits === cleanDigits ||
+              uPhoneDigits.endsWith(cleanDigits) ||
+              cleanDigits.endsWith(uPhoneDigits))
+          );
+        });
+        if (localMatch?.email) {
+          authEmail = localMatch.email.trim().toLowerCase();
+        }
       }
 
-      if (clean.includes('@') && !fbAuthSucceeded) {
-        registerFirebaseUser(clean, password).catch(() => {});
+      if (!authEmail) {
+        const msg =
+          'Phone login could not find a linked account yet. Please sign in once with your Email or Google account to link your phone number automatically.';
+        addToast(msg, 'error');
+        return { success: false, message: msg };
       }
-
-      return { success: true, message: 'Logged in successfully', user: safeLoggedInUser };
+    } else {
+      addToast('Please enter a valid email address or mobile phone number.', 'error');
+      return { success: false, message: 'Invalid email or phone number format.' };
     }
 
-    addToast('No account found with these credentials. Please register an account first.', 'error');
-    return { success: false, message: 'Account not found' };
+    // 2. Authenticate with Firebase Auth FIRST so request.auth is active before reading Firestore
+    const fbAuthRes = await signInFirebaseUser(authEmail, password);
+    if (!fbAuthRes.success || !fbAuthRes.user) {
+      const errCode = fbAuthRes.code || '';
+      if (errCode === 'auth/operation-not-allowed') {
+        const msg =
+          'Email/Password login is currently disabled in Firebase Console. Please enable Email/Password under Authentication → Sign-in method, or use "Continue with Google".';
+        addToast(msg, 'error');
+        return { success: false, message: msg };
+      }
+      if (
+        errCode === 'auth/wrong-password' ||
+        errCode === 'auth/invalid-credential' ||
+        errCode === 'auth/invalid-login-credentials'
+      ) {
+        const msg = 'Incorrect email/phone or password. Please check your credentials and try again.';
+        addToast(msg, 'error');
+        return { success: false, message: msg };
+      }
+      if (errCode === 'auth/user-not-found') {
+        const msg =
+          'No password account found for this email. If you previously signed up with Google, please click "Continue with Google", or create a new account.';
+        addToast(msg, 'error');
+        return { success: false, message: msg };
+      }
+      if (errCode === 'auth/too-many-requests') {
+        const msg = 'Too many failed login attempts. Please reset your password or try again later.';
+        addToast(msg, 'error');
+        return { success: false, message: msg };
+      }
+      const fallbackMsg = fbAuthRes.error || 'Authentication failed. Please check your credentials.';
+      addToast(fallbackMsg, 'error');
+      return { success: false, message: fallbackMsg };
+    }
+
+    // 3. Firebase Auth succeeded! Now fetch authoritative user profile from Firestore (UID, legacy ID, or email)
+    const fbUser = fbAuthRes.user;
+    const firestoreUser = (await fetchFirestoreUserForSignedInAuth(
+      fbUser.uid,
+      fbUser.email || authEmail
+    )) as (User & { hasLegacyPassword?: boolean }) | null;
+
+    if (firestoreUser?.hasLegacyPassword) {
+      stripLegacyFirestorePassword(firestoreUser.id).catch(() => {});
+    }
+
+    const baseEmail = (firestoreUser?.email || fbUser.email || authEmail).trim().toLowerCase();
+    const assignedRole: UserRole = firestoreUser
+      ? normalizeUserRole(firestoreUser.role)
+      : 'customer';
+
+    const loggedInUser: User = stripSensitiveUserFields({
+      ...(firestoreUser || {}),
+      id: firestoreUser?.id || `usr-fb-${fbUser.uid}`,
+      email: baseEmail,
+      fullName: sanitizeText(firestoreUser?.fullName || fbUser.displayName || 'User', 120),
+      role: assignedRole,
+      phone: sanitizeText(firestoreUser?.phone || fbUser.phoneNumber || '', 30),
+      approvalStatus: (firestoreUser?.approvalStatus as any) || 'approved',
+      isVerified: true,
+      avatarUrl: firestoreUser?.avatarUrl || fbUser.photoURL || '',
+      gender: (firestoreUser?.gender as any) || 'male',
+      createdAt: firestoreUser?.createdAt || new Date().toISOString(),
+      isBanned: Boolean(firestoreUser?.isBanned),
+      address: firestoreUser?.address || {
+        fullName: sanitizeText(firestoreUser?.fullName || fbUser.displayName || 'User', 120),
+        street: '',
+        city: 'Dhaka',
+        state: 'Dhaka',
+        postalCode: '1200',
+        country: 'Bangladesh',
+        phone: sanitizeText(firestoreUser?.phone || fbUser.phoneNumber || '', 30),
+      },
+    }) as User;
+
+    if (loggedInUser.isBanned) {
+      await signOut(auth).catch(() => {});
+      addToast('This account has been suspended by administration.', 'error');
+      return { success: false, message: 'Account suspended' };
+    }
+
+    // Ensure profile exists in Firestore and phone lookup index is populated for future phone logins
+    if (!firestoreUser) {
+      await saveFirestoreCustomer(loggedInUser).catch(() => {});
+    } else if (loggedInUser.phone) {
+      syncPhoneAuthLookup(loggedInUser.id, loggedInUser.email, loggedInUser.phone).catch(() => {});
+    }
+
+    setUsers(prev => {
+      const filtered = prev.filter(
+        u =>
+          u.id !== loggedInUser.id &&
+          (u.email ? u.email.toLowerCase() !== loggedInUser.email.toLowerCase() : true)
+      );
+      return [...filtered, loggedInUser];
+    });
+
+    setCurrentUserId(loggedInUser.id);
+    localStorage.setItem(STORAGE_KEY_CURRENT_USER_ID, loggedInUser.id);
+    setIsAuthModalOpen(false);
+
+    if (loggedInUser.role === 'admin') {
+      addToast(`Welcome back, ${loggedInUser.fullName} (Administrator)!`, 'success');
+    } else if (loggedInUser.role === 'moderator') {
+      addToast(`Welcome back, ${loggedInUser.fullName} (Staff/Moderator)!`, 'success');
+    } else {
+      addToast(`Signed in successfully as ${loggedInUser.fullName}!`, 'success');
+    }
+
+    return { success: true, message: 'Logged in successfully', user: loggedInUser };
   };
 
   // Security fix: Passwordless admin login bypass removed. Always require real authentication.
@@ -1603,6 +1606,60 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       const res = await signInWithGooglePopup();
       if (res.success && res.user) {
         const fbUser = res.user;
+        const cleanEmail = (fbUser.email || '').trim().toLowerCase();
+        // Fetch authoritative profile from Firestore after Google Auth succeeds (handles legacy IDs & roles)
+        const firestoreUser = (await fetchFirestoreUserForSignedInAuth(
+          fbUser.uid,
+          cleanEmail
+        )) as (User & { hasLegacyPassword?: boolean }) | null;
+
+        if (firestoreUser) {
+          if (firestoreUser.hasLegacyPassword) {
+            stripLegacyFirestorePassword(firestoreUser.id).catch(() => {});
+          }
+          if (firestoreUser.isBanned) {
+            await signOut(auth).catch(() => {});
+            addToast('This account has been suspended by administration.', 'error');
+            return { success: false, message: 'Account suspended' };
+          }
+          const safeUser = stripSensitiveUserFields({
+            ...firestoreUser,
+            role: normalizeUserRole(firestoreUser.role),
+            avatarUrl: firestoreUser.avatarUrl || fbUser.photoURL || '',
+            phone: firestoreUser.phone || fbUser.phoneNumber || '',
+          }) as User;
+
+          if (safeUser.phone) {
+            syncPhoneAuthLookup(safeUser.id, safeUser.email, safeUser.phone).catch(() => {});
+          }
+
+          setUsers(prev => {
+            const filtered = prev.filter(
+              u =>
+                u.id !== safeUser.id &&
+                (u.email ? u.email.toLowerCase() !== safeUser.email.toLowerCase() : true)
+            );
+            return [...filtered, safeUser];
+          });
+          setCurrentUserId(safeUser.id);
+          try {
+            localStorage.setItem(STORAGE_KEY_CURRENT_USER_ID, safeUser.id);
+          } catch {
+            // ignore
+          }
+          setIsAuthModalOpen(false);
+          if (safeUser.role === 'admin' || safeUser.role === 'moderator') {
+            setViewMode('dashboard');
+            if (safeUser.role === 'moderator') {
+              setDashboardTab('orders');
+            }
+            addToast(`Signed in with Google! Welcome back, ${safeUser.fullName} (${safeUser.role.toUpperCase()}).`, 'success');
+          } else {
+            addToast(`Signed in with Google! Welcome, ${safeUser.fullName}.`, 'success');
+          }
+          return { success: true, message: 'Logged in successfully with Google', user: safeUser };
+        }
+
         const gRes = loginWithGoogle({
           email: fbUser.email || '',
           fullName: fbUser.displayName || 'Google Customer',
@@ -1711,15 +1768,19 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
     setUsers(prev => [...prev, stripSensitiveUserFields(newUser) as User]);
 
-    // Hash password with PBKDF2-SHA256 before saving to Firestore (never store plaintext)
-    hashPasswordPBKDF2(session.password)
-      .then(passwordHash => saveFirestoreCustomer({ ...newUser, passwordHash }))
-      .catch(err => console.warn('Secure user persistence error:', err));
-
-    // Register in Firebase Authentication for server-verified login
-    registerFirebaseUser(session.email, session.password).catch(err => {
-      console.warn('Firebase Auth user registration notice:', err);
-    });
+    // Register in Firebase Auth FIRST so request.auth is established before saving to Firestore
+    registerFirebaseUser(session.email, session.password)
+      .then(async fbRes => {
+        const userId = fbRes.success && fbRes.user ? fbRes.user.uid : newUser.id;
+        const passwordHash = await hashPasswordPBKDF2(session.password);
+        await saveFirestoreCustomer({ ...newUser, id: userId, passwordHash });
+        if (fbRes.success && fbRes.user && newUser.phone) {
+          await syncPhoneAuthLookup(userId, session.email, newUser.phone);
+        }
+      })
+      .catch(err => {
+        console.warn('Secure user registration error:', err);
+      });
 
     setPendingRegistration(null);
     setAuthModalTab('login');
@@ -1957,10 +2018,34 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
     const cleanFullName = sanitizeText(data.fullName, 120);
     const cleanPhone = sanitizeText(data.phone, 30);
-    const passwordHash = await hashPasswordPBKDF2(data.password);
 
+    // 1. Register in Firebase Auth FIRST so request.auth is active for secure Firestore writes
+    const fbReg = await registerFirebaseUser(cleanEmail, data.password);
+    if (!fbReg.success || !fbReg.user) {
+      if (fbReg.code === 'auth/operation-not-allowed') {
+        const msg =
+          'Email/Password registration is currently disabled in Firebase Console. Please enable Email/Password under Authentication → Sign-in method, or click "Sign up with Google".';
+        addToast(msg, 'error');
+        return { success: false, message: msg };
+      }
+      if (fbReg.code === 'auth/email-already-in-use') {
+        const msg = 'An account with this email already exists. Please sign in instead.';
+        addToast(msg, 'error');
+        return { success: false, message: msg };
+      }
+      if (fbReg.code === 'auth/weak-password') {
+        const msg = 'Password is too weak. Please use at least 6 characters.';
+        addToast(msg, 'error');
+        return { success: false, message: msg };
+      }
+      const msg = fbReg.error || 'Could not create account. Please try again.';
+      addToast(msg, 'error');
+      return { success: false, message: msg };
+    }
+
+    const passwordHash = await hashPasswordPBKDF2(data.password);
     const newUser: User = {
-      id: `usr-cust-${Date.now()}`,
+      id: fbReg.user.uid,
       email: cleanEmail,
       fullName: cleanFullName,
       phone: cleanPhone,
@@ -1991,19 +2076,22 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           },
     };
 
-    setUsers(prev => [...prev, stripSensitiveUserFields(newUser) as User]);
-    // Save hashed password to Firestore (never plaintext)
-    await saveFirestoreCustomer({ ...newUser, passwordHash });
+    const safeNewUser = stripSensitiveUserFields(newUser) as User;
+    setUsers(prev => {
+      const filtered = prev.filter(u => u.id !== safeNewUser.id && u.email.toLowerCase() !== cleanEmail);
+      return [...filtered, safeNewUser];
+    });
 
-    // Register in Firebase Auth for server-verified sessions
-    registerFirebaseUser(newUser.email, data.password).catch(() => {});
+    // Save hashed password to Firestore (never plaintext) + phone lookup index
+    await saveFirestoreCustomer({ ...newUser, passwordHash });
+    await syncPhoneAuthLookup(newUser.id, cleanEmail, cleanPhone);
 
     setCurrentUserId(newUser.id);
     localStorage.setItem(STORAGE_KEY_CURRENT_USER_ID, newUser.id);
     setIsAuthModalOpen(false);
 
     addToast(`Welcome ${newUser.fullName}! Your customer account has been created successfully.`, 'success');
-    return { success: true, message: 'Registration successful!', user: newUser };
+    return { success: true, message: 'Registration successful!', user: safeNewUser };
   };
 
   const logout = () => {
@@ -2148,15 +2236,14 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     setUsers(prev => {
       const next = prev.map(u => {
         if (u.id === currentUser.id) {
-          const updated: User = {
+          const updated: User = stripSensitiveUserFields({
             ...u,
-            ...(updates.fullName !== undefined && { fullName: updates.fullName.trim() }),
-            ...(updates.email !== undefined && { email: updates.email.trim() }),
-            ...(updates.phone !== undefined && { phone: updates.phone.trim() }),
+            ...(updates.fullName !== undefined && { fullName: sanitizeText(updates.fullName, 120) }),
+            ...(updates.email !== undefined && { email: updates.email.trim().toLowerCase() }),
+            ...(updates.phone !== undefined && { phone: sanitizeText(updates.phone, 30) }),
             ...(updates.gender !== undefined && { gender: updates.gender }),
-            ...(updates.password !== undefined && updates.password.trim() !== '' && { password: updates.password }),
             ...(updates.address !== undefined && { address: updates.address }),
-          };
+          }) as User;
           updatedUserProfile = updated;
           return updated;
         }
@@ -2166,9 +2253,19 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       return next;
     });
 
-    // Persist full customer profile with address & gender to Firestore
+    // Persist full customer profile (never plaintext password) + sync phone lookup index
     if (updatedUserProfile) {
-      saveFirestoreCustomer(updatedUserProfile);
+      const profileToSave = updatedUserProfile as User;
+      if (updates.password && updates.password.trim().length >= 6) {
+        hashPasswordPBKDF2(updates.password.trim())
+          .then(passwordHash => saveFirestoreCustomer({ ...profileToSave, passwordHash }))
+          .catch(() => saveFirestoreCustomer(profileToSave));
+      } else {
+        saveFirestoreCustomer(profileToSave);
+      }
+      if (profileToSave.phone && profileToSave.email) {
+        syncPhoneAuthLookup(profileToSave.id, profileToSave.email, profileToSave.phone).catch(() => {});
+      }
     }
 
     addToast('Profile & preferences updated and saved to Database!', 'success');

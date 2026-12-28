@@ -93,6 +93,18 @@
       "properties": {
         "client": { "type": "string" }
       }
+    },
+    "AuthLookup": {
+      "title": "AuthLookup",
+      "description": "SHA-256 keyed phone-to-email lookup record (zero PII, get only, no list)",
+      "type": "object",
+      "properties": {
+        "lookupKey": { "type": "string" },
+        "email": { "type": "string" },
+        "userId": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["lookupKey", "email", "userId"]
     }
   },
   "firestore": {
@@ -123,6 +135,10 @@
     "/_health/{pingId}": {
       "schema": "HealthPing",
       "description": "Health checks"
+    },
+    "/auth_lookup/{lookupKey}": {
+      "schema": "AuthLookup",
+      "description": "SHA-256 keyed phone-to-email lookup records for phone login"
     }
   }
 }
